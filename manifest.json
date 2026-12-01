@@ -1,0 +1,13 @@
+{
+  "name": "Mazaady Translations Sync",
+  "id": "mazaady-translations-sync",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "networkAccess": {
+    "allowedDomains": ["https://api.github.com"],
+    "reasoning": "Opens a pull request with the exported translations in the MazaadyPortal/mazaady-translations GitHub repository."
+  }
+}

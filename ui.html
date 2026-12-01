@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        font:
+          12px/1.5 Inter,
+          system-ui,
+          sans-serif;
+        margin: 0;
+        padding: 16px;
+        color: var(--figma-color-text, #222);
+        background: var(--figma-color-bg, #fff);
+      }
+      h1 {
+        font-size: 14px;
+        margin: 0 0 4px;
+      }
+      p {
+        margin: 0 0 12px;
+        color: var(--figma-color-text-secondary, #666);
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        margin: 10px 0 4px;
+      }
+      input {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 6px 8px;
+        border: 1px solid var(--figma-color-border, #ccc);
+        border-radius: 4px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      .row.tight {
+        margin-top: 0;
+      }
+      button {
+        flex: 1;
+        min-height: 32px;
+        border: 0;
+        border-radius: 6px;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--figma-color-bg-brand, #0d99ff);
+        color: var(--figma-color-text-onbrand, #fff);
+      }
+      button.secondary {
+        background: var(--figma-color-bg-secondary, #eee);
+        color: inherit;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      button.link {
+        flex: 0;
+        background: none;
+        color: var(--figma-color-text-brand, #0d99ff);
+        font-weight: 400;
+        padding: 0 4px;
+        white-space: nowrap;
+      }
+      #log {
+        margin-top: 14px;
+        padding: 8px;
+        min-height: 120px;
+        max-height: 220px;
+        overflow: auto;
+        white-space: pre-wrap;
+        border-radius: 4px;
+        background: var(--figma-color-bg-secondary, #f5f5f5);
+      }
+      #log .error {
+        color: var(--figma-color-text-danger, #d00);
+      }
+      #log a {
+        color: var(--figma-color-text-brand, #0d99ff);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Mazaady Translations Sync</h1>
+    <p>
+      Sends the "Strings" variables of this file to GitHub as a pull request. Developers get the
+      translations from the repository, not from Figma.
+    </p>
+
+    <label for="repository">GitHub repository</label>
+    <input id="repository" autocomplete="off" spellcheck="false" />
+
+    <label for="token">GitHub token</label>
+    <div class="row tight">
+      <input
+        id="token"
+        type="password"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="Fine-grained token: Contents + Pull requests (write)"
+      />
+      <button id="forget" class="link" type="button">Forget</button>
+    </div>
+
+    <div class="row">
+      <button id="sync" class="primary" type="button">Open pull request</button>
+      <button id="download" class="secondary" type="button">Download JSON</button>
+    </div>
+
+    <div id="log" aria-live="polite"></div>
+
+    <script>
+      const EXPORT_PATH = 'figma/strings.json';
+      const API = 'https://api.github.com';
+      const RAW = 'application/vnd.github.raw+json';
+      const LIST_LIMIT = 40;
+
+      const repositoryInput = document.getElementById('repository');
+      const tokenInput = document.getElementById('token');
+      const syncButton = document.getElementById('sync');
+      const downloadButton = document.getElementById('download');
+      const log = document.getElementById('log');
+
+      function post(message) {
+        parent.postMessage({ pluginMessage: message }, '*');
+      }
+
+      function write(text, className) {
+        const line = document.createElement('div');
+        line.textContent = text;
+        if (className) {
+          line.className = className;
+        }
+        log.appendChild(line);
+        log.scrollTop = log.scrollHeight;
+      }
+
+      function writeLink(url) {
+        const line = document.createElement('div');
+        const anchor = document.createElement('a');
+        anchor.textContent = url;
+        anchor.href = url;
+        anchor.target = '_blank';
+        anchor.rel = 'noopener';
+        line.appendChild(anchor);
+        log.appendChild(line);
+      }
+
+      function busy(isBusy) {
+        syncButton.disabled = isBusy;
+        downloadButton.disabled = isBusy;
+      }
+
+      function serialise(data) {
+        return JSON.stringify(data, null, 2) + '\n';
+      }
+
+      function toBase64(text) {
+        const bytes = new TextEncoder().encode(text);
+        let binary = '';
+        for (let index = 0; index < bytes.length; index += 0x8000) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
+        }
+        return btoa(binary);
+      }
+
+      async function github(method, path, body, accept) {
+        const response = await fetch(API + path, {
+          method: method,
+          headers: {
+            Authorization: 'Bearer ' + tokenInput.value.trim(),
+            Accept: accept || 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'Content-Type': 'application/json',
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (response.status === 404 && method === 'GET') {
+          return null;
+        }
+        if (!response.ok) {
+          let detail = response.statusText;
+          try {
+            detail = (await response.json()).message || detail;
+          } catch (ignored) {
+            // Keep the status text.
+          }
+          if (response.status === 401) {
+            throw new Error('GitHub rejected the token (401). Create a new token and try again.');
+          }
+          if (response.status === 403 || response.status === 404) {
+            throw new Error(
+              'The token cannot write to this repository (' +
+                response.status +
+                ': ' +
+                detail +
+                '). It needs Contents and Pull requests: read and write.',
+            );
+          }
+          throw new Error(method + ' ' + path + ' failed: ' + response.status + ' ' + detail);
+        }
+        if (accept === RAW) {
+          return response.text();
+        }
+        return response.status === 204 ? null : response.json();
+      }
+
+      /** Names added, changed and removed between two exports, compared by variable name. */
+      function compare(previous, next) {
+        const before = new Map();
+        for (const variable of previous ? previous.variables : []) {
+          before.set(variable.name, JSON.stringify(variable.values));
+        }
+        const added = [];
+        const changed = [];
+        const after = new Set();
+        for (const variable of next.variables) {
+          after.add(variable.name);
+          if (!before.has(variable.name)) {
+            added.push(variable.name);
+          } else if (before.get(variable.name) !== JSON.stringify(variable.values)) {
+            changed.push(variable.name);
+          }
+        }
+        const removed = Array.from(before.keys()).filter(function (name) {
+          return !after.has(name);
+        });
+        return { added: added, changed: changed, removed: removed };
+      }
+
+      function listSection(title, names) {
+        if (names.length === 0) {
+          return '';
+        }
+        const lines = names.slice(0, LIST_LIMIT).map(function (name) {
+          return '- `' + name.replace(/`/g, "'") + '`';
+        });
+        if (names.length > LIST_LIMIT) {
+          lines.push('- … and ' + (names.length - LIST_LIMIT) + ' more');
+        }
+        return '\n### ' + title + ' (' + names.length + ')\n\n' + lines.join('\n') + '\n';
+      }
+
+      function timestamp() {
+        const iso = new Date().toISOString();
+        return iso.slice(0, 10).replace(/-/g, '') + '-' + iso.slice(11, 19).replace(/:/g, '');
+      }
+
+      function pullRequestBody(data, changes, skipped) {
+        let body =
+          'Translations exported from the Figma file **' +
+          data.source.fileName +
+          '**, collection **' +
+          data.source.collection +
+          '**: ' +
+          data.variables.length +
+          ' strings in ' +
+          data.modes.join(', ') +
+          '.\n\nThe **Figma sync** workflow converts `figma/strings.json` into `source/` and ' +
+          '`generated/` and commits the result to this branch. Merge after the checks pass.\n';
+        if (changes.removed.length > 0) {
+          body +=
+            '\n> [!WARNING]\n> Removed or renamed strings break app code that still uses their ' +
+            'keys. Check with the Web, iOS and Android teams before merging.\n';
+        }
+        body += listSection('Added', changes.added);
+        body += listSection('Changed', changes.changed);
+        body += listSection('Removed', changes.removed);
+        if (skipped.length > 0) {
+          body += '\nSkipped non-text variables: ' + skipped.join(', ') + '.\n';
+        }
+        return body;
+      }
+
+      async function openPullRequest(data, skipped) {
+        const repository = repositoryInput.value.trim();
+        if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) {
+          throw new Error('Repository must look like owner/name.');
+        }
+        if (!tokenInput.value.trim()) {
+          throw new Error('Paste a GitHub token first.');
+        }
+        post({ type: 'save-settings', token: tokenInput.value.trim(), repository: repository });
+
+        const base = '/repos/' + repository;
+        write('Reading ' + repository + '…');
+        const repo = await github('GET', base);
+        if (!repo) {
+          throw new Error(repository + ' was not found, or the token cannot see it.');
+        }
+        const branch = repo.default_branch;
+        const head = await github('GET', base + '/git/ref/heads/' + encodeURIComponent(branch));
+        const headSha = head.object.sha;
+
+        const text = serialise(data);
+        const previousText = await github(
+          'GET',
+          base + '/contents/' + EXPORT_PATH + '?ref=' + encodeURIComponent(branch),
+          null,
+          RAW,
+        );
+        if (previousText === text) {
+          write('No changes: GitHub already has these translations.');
+          post({ type: 'notify', text: 'Translations are already up to date.' });
+          return;
+        }
+        let previous = null;
+        try {
+          previous = previousText ? JSON.parse(previousText) : null;
+        } catch (ignored) {
+          previous = null;
+        }
+        const changes = compare(previous, data);
+        write(
+          changes.added.length +
+            ' added, ' +
+            changes.changed.length +
+            ' changed, ' +
+            changes.removed.length +
+            ' removed.',
+        );
+
+        write('Uploading…');
+        const blob = await github('POST', base + '/git/blobs', {
+          content: toBase64(text),
+          encoding: 'base64',
+        });
+        const headCommit = await github('GET', base + '/git/commits/' + headSha);
+        const tree = await github('POST', base + '/git/trees', {
+          base_tree: headCommit.tree.sha,
+          tree: [{ path: EXPORT_PATH, mode: '100644', type: 'blob', sha: blob.sha }],
+        });
+        const stamp = timestamp();
+        const commit = await github('POST', base + '/git/commits', {
+          message: 'feat: sync translations from Figma (' + stamp + ')',
+          tree: tree.sha,
+          parents: [headSha],
+        });
+        const newBranch = 'figma-sync/' + stamp;
+        await github('POST', base + '/git/refs', {
+          ref: 'refs/heads/' + newBranch,
+          sha: commit.sha,
+        });
+        const pull = await github('POST', base + '/pulls', {
+          title: 'Sync translations from Figma (' + stamp + ')',
+          head: newBranch,
+          base: branch,
+          body: pullRequestBody(data, changes, skipped),
+        });
+        write('Pull request opened:');
+        writeLink(pull.html_url);
+        post({ type: 'notify', text: 'Pull request #' + pull.number + ' opened.' });
+      }
+
+      function download(data) {
+        const anchor = document.createElement('a');
+        anchor.href = URL.createObjectURL(
+          new Blob([serialise(data)], { type: 'application/json' }),
+        );
+        anchor.download = 'strings.json';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        write('Downloaded strings.json. Commit it as figma/strings.json in the repository.');
+      }
+
+      syncButton.onclick = function () {
+        log.textContent = '';
+        busy(true);
+        write('Reading the Strings variables…');
+        post({ type: 'export', purpose: 'sync' });
+      };
+
+      downloadButton.onclick = function () {
+        log.textContent = '';
+        busy(true);
+        post({ type: 'export', purpose: 'download' });
+      };
+
+      document.getElementById('forget').onclick = function () {
+        tokenInput.value = '';
+        post({ type: 'forget-token' });
+        write('Token removed from this computer.');
+      };
+
+      onmessage = async function (event) {
+        const message = event.data.pluginMessage;
+        if (!message) {
+          return;
+        }
+        if (message.type === 'settings') {
+          repositoryInput.value = message.repository;
+          tokenInput.value = message.token;
+        } else if (message.type === 'error') {
+          write(message.message, 'error');
+          busy(false);
+        } else if (message.type === 'export-result') {
+          write(
+            'Found ' +
+              message.data.variables.length +
+              ' strings in ' +
+              message.data.modes.join(', ') +
+              '.',
+          );
+          try {
+            if (message.purpose === 'download') {
+              download(message.data);
+            } else {
+              await openPullRequest(message.data, message.skipped);
+            }
+          } catch (error) {
+            write(error instanceof Error ? error.message : String(error), 'error');
+            post({ type: 'notify', text: 'Sync failed. See the plugin window.', error: true });
+          } finally {
+            busy(false);
+          }
+        }
+      };
+    </script>
+  </body>
+</html>
