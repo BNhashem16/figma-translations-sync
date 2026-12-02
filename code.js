@@ -9,11 +9,14 @@
 const COLLECTION_NAME = 'Strings';
 const FORMAT_VERSION = 1;
 const DEFAULT_REPOSITORY = 'MazaadyPortal/mazaady-translations';
+const DEFAULT_PROJECT = 'mazaady';
 const STORAGE_TOKEN = 'githubToken';
 const STORAGE_REPOSITORY = 'githubRepository';
+/** The project is remembered per Figma file, because each product has its own file. */
+const STORAGE_PROJECT_PREFIX = 'project:';
 const MAX_ALIAS_DEPTH = 10;
 
-figma.showUI(__html__, { width: 420, height: 560, themeColors: true });
+figma.showUI(__html__, { width: 420, height: 620, themeColors: true });
 
 function compareNames(a, b) {
   if (a.name < b.name) {
@@ -101,10 +104,12 @@ async function buildExport() {
 async function sendSettings() {
   const token = await figma.clientStorage.getAsync(STORAGE_TOKEN);
   const repository = await figma.clientStorage.getAsync(STORAGE_REPOSITORY);
+  const project = await figma.clientStorage.getAsync(STORAGE_PROJECT_PREFIX + figma.root.name);
   figma.ui.postMessage({
     type: 'settings',
     token: typeof token === 'string' ? token : '',
     repository: typeof repository === 'string' && repository ? repository : DEFAULT_REPOSITORY,
+    project: typeof project === 'string' && project ? project : DEFAULT_PROJECT,
     fileName: figma.root.name,
   });
 }
@@ -124,6 +129,10 @@ figma.ui.onmessage = async function (message) {
       await figma.clientStorage.setAsync(
         STORAGE_REPOSITORY,
         String(message.repository || DEFAULT_REPOSITORY),
+      );
+      await figma.clientStorage.setAsync(
+        STORAGE_PROJECT_PREFIX + figma.root.name,
+        String(message.project || DEFAULT_PROJECT),
       );
       figma.ui.postMessage({ type: 'settings-saved' });
     } else if (message.type === 'forget-token') {

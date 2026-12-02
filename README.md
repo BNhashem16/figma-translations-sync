@@ -4,9 +4,10 @@ A private Figma plugin that sends the text in a Figma **variable collection** to
 request, so developers get translations from Git instead of from Figma.
 
 It reads the **Strings** collection of the open file, with one mode per language (for example
-`en`, `ar`, `fr`, `tr`), writes it as `figma/strings.json`, and opens a pull request in the
-target repository (default: `MazaadyPortal/mazaady-translations`). That repository converts the
-file into Web, iOS and Android translation files.
+`en`, `ar`, `fr`, `tr`), writes it as `projects/<project>/figma/strings.json`, and opens a pull
+request in the target repository (default: `MazaadyPortal/mazaady-translations`). That repository
+holds the translations of several projects, one folder each in `projects/`, and converts the file
+into Web, iOS and Android translation files.
 
 ## Install (once per computer)
 
@@ -35,11 +36,14 @@ folder. Figma reads the files on every run, so you don't need to import again.
 2. Run **Plugins → Development → Mazaady Translations Sync**.
 3. The first time, paste a GitHub token (see below). Change **GitHub repository** if you sync to
    a repository other than the default.
-4. Click **Open pull request**. The plugin lists added, changed and removed strings and links to
+4. Set **Project** to the project's folder name in `projects/` (default: `mazaady`). The plugin
+   remembers the project for each Figma file, so set it once per file. It refuses a project that
+   has no folder in the repository; a developer adds new projects there first.
+5. Click **Open pull request**. The plugin lists added, changed and removed strings and links to
    the new pull request. If nothing changed, it says so and opens nothing.
 
-**Download JSON** saves the same `strings.json` without GitHub. Commit it as `figma/strings.json`
-in the target repository yourself.
+**Download JSON** saves the same `strings.json` without GitHub. Commit it as
+`projects/<project>/figma/strings.json` in the target repository yourself.
 
 ## GitHub token
 
@@ -56,11 +60,12 @@ The token is stored with `figma.clientStorage` on that computer only, never in t
 ## What the plugin can do
 
 - Network access is limited to `https://api.github.com` (see `manifest.json`).
-- It creates a `figma-sync/<timestamp>` branch, one commit that changes `figma/strings.json`, and a
-  pull request. It never pushes to the default branch.
+- It creates a `figma-sync/<project>/<timestamp>` branch, one commit that changes
+  `projects/<project>/figma/strings.json`, and a pull request. It never pushes to the default
+  branch.
 - It only reads the document. It doesn't change any layer or variable.
 
-## Export format (`figma/strings.json`, format version 1)
+## Export format (`projects/<project>/figma/strings.json`, format version 1)
 
 ```json
 {
@@ -72,7 +77,12 @@ The token is stored with `figma.clientStorage` on that computer only, never in t
     {
       "id": "VariableID:1:2",
       "name": "apple_login",
-      "values": { "en": "Login By Apple", "ar": "الدخول بحساب أبل", "fr": "…", "tr": "…" }
+      "values": {
+        "en": "Login By Apple",
+        "ar": "الدخول بحساب أبل",
+        "fr": "…",
+        "tr": "…"
+      }
     }
   ]
 }
@@ -84,10 +94,11 @@ The token is stored with `figma.clientStorage` on that computer only, never in t
 
 ## Files
 
-| File            | Role                                                              |
-| --------------- | ----------------------------------------------------------------- |
-| `manifest.json` | Plugin definition: name, entry files, network access              |
-| `code.js`       | Runs inside Figma: reads the variables, stores settings           |
-| `ui.html`       | Plugin window: token, repository, GitHub API calls, JSON download |
+| File            | Role                                                                       |
+| --------------- | -------------------------------------------------------------------------- |
+| `manifest.json` | Plugin definition: name, entry files, network access                       |
+| `code.js`       | Runs inside Figma: reads the variables, stores settings                    |
+| `ui.html`       | Plugin window: token, repository, project, GitHub API calls, JSON download |
 
-The collection name (`Strings`) and the default repository are constants at the top of `code.js`.
+The collection name (`Strings`), the default repository and the default project are constants at
+the top of `code.js`.

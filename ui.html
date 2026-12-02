@@ -101,6 +101,14 @@
     <label for="repository">GitHub repository</label>
     <input id="repository" autocomplete="off" spellcheck="false" />
 
+    <label for="project">Project</label>
+    <input
+      id="project"
+      autocomplete="off"
+      spellcheck="false"
+      placeholder="Folder in projects/, for example mazaady"
+    />
+
     <label for="token">GitHub token</label>
     <div class="row tight">
       <input
@@ -121,12 +129,13 @@
     <div id="log" aria-live="polite"></div>
 
     <script>
-      const EXPORT_PATH = 'figma/strings.json';
+      const PROJECT_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
       const API = 'https://api.github.com';
       const RAW = 'application/vnd.github.raw+json';
       const LIST_LIMIT = 40;
 
       const repositoryInput = document.getElementById('repository');
+      const projectInput = document.getElementById('project');
       const tokenInput = document.getElementById('token');
       const syncButton = document.getElementById('sync');
       const downloadButton = document.getElementById('download');
@@ -257,9 +266,30 @@
         return iso.slice(0, 10).replace(/-/g, '') + '-' + iso.slice(11, 19).replace(/:/g, '');
       }
 
-      function pullRequestBody(data, changes, skipped) {
+      function exportPath(project) {
+        return 'projects/' + project + '/figma/strings.json';
+      }
+
+      /** Project folders of the repository: the directories in projects/. */
+      async function listProjects(base, branch) {
+        const entries = await github(
+          'GET',
+          base + '/contents/projects?ref=' + encodeURIComponent(branch),
+        );
+        return (entries || [])
+          .filter(function (entry) {
+            return entry.type === 'dir';
+          })
+          .map(function (entry) {
+            return entry.name;
+          });
+      }
+
+      function pullRequestBody(project, data, changes, skipped) {
         let body =
-          'Translations exported from the Figma file **' +
+          'Translations of project **' +
+          project +
+          '** exported from the Figma file **' +
           data.source.fileName +
           '**, collection **' +
           data.source.collection +
@@ -267,8 +297,13 @@
           data.variables.length +
           ' strings in ' +
           data.modes.join(', ') +
-          '.\n\nThe **Figma sync** workflow converts `figma/strings.json` into `source/` and ' +
-          '`generated/` and commits the result to this branch. Merge after the checks pass.\n';
+          '.\n\nThe **Figma sync** workflow converts `' +
+          exportPath(project) +
+          '` into `projects/' +
+          project +
+          '/source/` and `projects/' +
+          project +
+          '/generated/` and commits the result to this branch. Merge after the checks pass.\n';
         if (changes.removed.length > 0) {
           body +=
             '\n> [!WARNING]\n> Removed or renamed strings break app code that still uses their ' +
@@ -288,10 +323,21 @@
         if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) {
           throw new Error('Repository must look like owner/name.');
         }
+        const project = projectInput.value.trim();
+        if (!PROJECT_PATTERN.test(project)) {
+          throw new Error(
+            'Project must be a folder name in projects/: lower-case letters, digits and hyphens.',
+          );
+        }
         if (!tokenInput.value.trim()) {
           throw new Error('Paste a GitHub token first.');
         }
-        post({ type: 'save-settings', token: tokenInput.value.trim(), repository: repository });
+        post({
+          type: 'save-settings',
+          token: tokenInput.value.trim(),
+          repository: repository,
+          project: project,
+        });
 
         const base = '/repos/' + repository;
         write('Reading ' + repository + '…');
@@ -303,15 +349,29 @@
         const head = await github('GET', base + '/git/ref/heads/' + encodeURIComponent(branch));
         const headSha = head.object.sha;
 
+        const projects = await listProjects(base, branch);
+        if (projects.indexOf(project) === -1) {
+          throw new Error(
+            'Project "' +
+              project +
+              '" does not exist in ' +
+              repository +
+              '. Available: ' +
+              (projects.join(', ') || 'none') +
+              '. A developer adds new projects in projects/<name>/.',
+          );
+        }
+        const path = exportPath(project);
+
         const text = serialise(data);
         const previousText = await github(
           'GET',
-          base + '/contents/' + EXPORT_PATH + '?ref=' + encodeURIComponent(branch),
+          base + '/contents/' + path + '?ref=' + encodeURIComponent(branch),
           null,
           RAW,
         );
         if (previousText === text) {
-          write('No changes: GitHub already has these translations.');
+          write('No changes: GitHub already has these ' + project + ' translations.');
           post({ type: 'notify', text: 'Translations are already up to date.' });
           return;
         }
@@ -339,24 +399,24 @@
         const headCommit = await github('GET', base + '/git/commits/' + headSha);
         const tree = await github('POST', base + '/git/trees', {
           base_tree: headCommit.tree.sha,
-          tree: [{ path: EXPORT_PATH, mode: '100644', type: 'blob', sha: blob.sha }],
+          tree: [{ path: path, mode: '100644', type: 'blob', sha: blob.sha }],
         });
         const stamp = timestamp();
         const commit = await github('POST', base + '/git/commits', {
-          message: 'feat: sync translations from Figma (' + stamp + ')',
+          message: 'feat(' + project + '): sync translations from Figma (' + stamp + ')',
           tree: tree.sha,
           parents: [headSha],
         });
-        const newBranch = 'figma-sync/' + stamp;
+        const newBranch = 'figma-sync/' + project + '/' + stamp;
         await github('POST', base + '/git/refs', {
           ref: 'refs/heads/' + newBranch,
           sha: commit.sha,
         });
         const pull = await github('POST', base + '/pulls', {
-          title: 'Sync translations from Figma (' + stamp + ')',
+          title: 'Sync ' + project + ' translations from Figma (' + stamp + ')',
           head: newBranch,
           base: branch,
-          body: pullRequestBody(data, changes, skipped),
+          body: pullRequestBody(project, data, changes, skipped),
         });
         write('Pull request opened:');
         writeLink(pull.html_url);
@@ -372,7 +432,11 @@
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
-        write('Downloaded strings.json. Commit it as figma/strings.json in the repository.');
+        write(
+          'Downloaded strings.json. Commit it as ' +
+            exportPath(projectInput.value.trim() || '<project>') +
+            ' in the repository.',
+        );
       }
 
       syncButton.onclick = function () {
@@ -401,6 +465,7 @@
         }
         if (message.type === 'settings') {
           repositoryInput.value = message.repository;
+          projectInput.value = message.project;
           tokenInput.value = message.token;
         } else if (message.type === 'error') {
           write(message.message, 'error');
