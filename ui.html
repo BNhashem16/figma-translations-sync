@@ -26,8 +26,7 @@
         font-weight: 600;
         margin: 10px 0 4px;
       }
-      input,
-      select {
+      input {
         box-sizing: border-box;
         width: 100%;
         padding: 6px 8px;
@@ -77,8 +76,8 @@
       #log {
         margin-top: 14px;
         padding: 8px;
-        min-height: 120px;
-        max-height: 220px;
+        min-height: 160px;
+        max-height: 280px;
         overflow: auto;
         white-space: pre-wrap;
         border-radius: 4px;
@@ -95,23 +94,12 @@
   <body>
     <h1>Figma Translations Sync</h1>
     <p>
-      Sends the strings of this file to GitHub as a pull request, one file per section of the
-      page below, so each part of the product has its own translations.
+      Builds the translation files of each app (iOS, Android, Web) from the strings in this file,
+      in the app's own format, and opens a pull request with them ready to copy.
     </p>
 
-    <label for="page">Page</label>
-    <select id="page"></select>
-
-    <label for="repository">GitHub repository</label>
+    <label for="repository">Translations repository</label>
     <input id="repository" autocomplete="off" spellcheck="false" placeholder="owner/name" />
-
-    <label for="project">Project</label>
-    <input
-      id="project"
-      autocomplete="off"
-      spellcheck="false"
-      placeholder="Folder in projects/, for example my-app"
-    />
 
     <label for="token">GitHub token</label>
     <div class="row tight">
@@ -120,29 +108,728 @@
         type="password"
         autocomplete="off"
         spellcheck="false"
-        placeholder="Fine-grained token: Contents + Pull requests (write)"
+        placeholder="Fine-grained token (see README)"
       />
       <button id="forget" class="link" type="button">Forget</button>
     </div>
 
     <div class="row">
       <button id="sync" class="primary" type="button">Open pull request</button>
-      <button id="download" class="secondary" type="button">Download JSON</button>
+      <button id="download" class="secondary" type="button">Download ZIP</button>
     </div>
 
     <div id="log" aria-live="polite"></div>
 
+    <!--
+      Core: pure functions with no DOM or network access, so they can be tested in Node
+      (see test/core.test.js). Exposed as the global `Core`.
+    -->
+    <script id="core">
+      var Core = (function () {
+        const ADDED_MARK = 'Added from Figma';
+
+        /**
+         * Same text for "did it change?": case, whitespace and quote style don't count, so Figma
+         * text with other capitals (often a design typo) doesn't overwrite the app's text.
+         */
+        function same(text) {
+          return text
+            .replace(/\r\n?/g, '\n')
+            .replace(/[‘’ʼ]/g, "'")
+            .replace(/[“”]/g, '"')
+            .replace(/…/g, '...')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+        }
+
+        /** Text as written into an app file: Unix line breaks, no outer whitespace. */
+        function clean(text) {
+          return text.replace(/\r\n?/g, '\n').trim();
+        }
+
+        /** printf placeholders (iOS and Android): %@, %d, %1$s, %.2f, %%. */
+        const PRINTF = /%(\d+\$)?[-#+ 0,'(]*\d*(\.\d+)?(hh|h|ll|l|q|z|t|j)?[a-zA-Z@%]/;
+        /** Web placeholders and ICU messages: {name}, {count, plural, ...}. */
+        const BRACES = /\{[^{}]*\}|\{[^{}]*\{/;
+
+        // ---------------------------------------------------------------- iOS .strings
+
+        const STRINGS_LINE = /^(\s*"((?:[^"\\]|\\.)*)"\s*=\s*")((?:[^"\\]|\\.)*)("\s*;.*)$/;
+
+        function unescapeStrings(raw) {
+          return raw.replace(/\\(U[0-9a-fA-F]{4}|u[0-9a-fA-F]{4}|.)/g, function (all, code) {
+            if (code === 'n') {
+              return '\n';
+            }
+            if (code === 't') {
+              return '\t';
+            }
+            if (code === 'r') {
+              return '\r';
+            }
+            if (code.length === 5) {
+              return String.fromCharCode(parseInt(code.slice(1), 16));
+            }
+            return code;
+          });
+        }
+
+        function escapeStrings(text) {
+          return text
+            .replace(/\\/g, '\\\\')
+            .replace(/"/g, '\\"')
+            .replace(/\n/g, '\\n')
+            .replace(/\t/g, '\\t');
+        }
+
+        const stringsFormat = {
+          id: 'strings',
+          codeSyntax: 'iOS',
+          placeholder: PRINTF,
+          validKey: function (key) {
+            return key.length > 0;
+          },
+          parse: function (text) {
+            const lines = text.split('\n');
+            const entries = new Map();
+            let inComment = false;
+            lines.forEach(function (line, index) {
+              const trimmed = line.trim();
+              if (inComment) {
+                inComment = trimmed.indexOf('*/') === -1;
+                return;
+              }
+              if (trimmed.startsWith('/*')) {
+                inComment = trimmed.indexOf('*/', 2) === -1;
+                return;
+              }
+              if (trimmed.startsWith('//')) {
+                return;
+              }
+              const match = STRINGS_LINE.exec(line);
+              if (match) {
+                const key = unescapeStrings(match[2]);
+                if (!entries.has(key)) {
+                  entries.set(key, { value: unescapeStrings(match[3]), line: index, reason: '' });
+                }
+              }
+            });
+            return { text: text, lines: lines, entries: entries };
+          },
+          write: function (parsed, updates, additions) {
+            const lines = parsed.lines.slice();
+            updates.forEach(function (value, key) {
+              const entry = parsed.entries.get(key);
+              const match = STRINGS_LINE.exec(lines[entry.line]);
+              lines[entry.line] = match[1] + escapeStrings(value) + match[4];
+            });
+            let text = lines.join('\n');
+            if (additions.length > 0) {
+              if (text.trim() === '') {
+                text = '';
+              } else if (!text.endsWith('\n')) {
+                text += '\n';
+              }
+              text +=
+                (text ? '\n' : '') +
+                '// ' +
+                ADDED_MARK +
+                '\n' +
+                additions
+                  .map(function (pair) {
+                    return '"' + escapeStrings(pair[0]) + '" = "' + escapeStrings(pair[1]) + '";';
+                  })
+                  .join('\n') +
+                '\n';
+            }
+            return { text: text, errors: [] };
+          },
+        };
+
+        // ---------------------------------------------------------------- Android strings.xml
+
+        const XML_STRING = /<string\s+name="([^"]+)"([^>]*)>([\s\S]*?)<\/string>/g;
+        const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
+
+        function unescapeAndroid(raw) {
+          return raw
+            .replace(/&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, function (all, name) {
+              if (name[0] === '#') {
+                return String.fromCodePoint(
+                  name[1] === 'x' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10),
+                );
+              }
+              return ENTITIES[name];
+            })
+            .replace(/\\(u[0-9a-fA-F]{4}|.)/g, function (all, code) {
+              if (code === 'n') {
+                return '\n';
+              }
+              if (code === 't') {
+                return '\t';
+              }
+              if (code.length === 5) {
+                return String.fromCharCode(parseInt(code.slice(1), 16));
+              }
+              return code;
+            });
+        }
+
+        function escapeAndroid(text) {
+          const escaped = text
+            .replace(/\\/g, '\\\\')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/'/g, "\\'")
+            .replace(/"/g, '\\"')
+            .replace(/\n/g, '\\n')
+            .replace(/\t/g, '\\t');
+          return /^[@?]/.test(escaped) ? '\\' + escaped : escaped;
+        }
+
+        const xmlFormat = {
+          id: 'xml',
+          codeSyntax: 'ANDROID',
+          placeholder: PRINTF,
+          validKey: function (key) {
+            return /^[A-Za-z_][A-Za-z0-9_.]*$/.test(key);
+          },
+          parse: function (text) {
+            const comments = [];
+            const commentPattern = /<!--[\s\S]*?-->/g;
+            let comment;
+            while ((comment = commentPattern.exec(text))) {
+              comments.push([comment.index, comment.index + comment[0].length]);
+            }
+            const entries = new Map();
+            XML_STRING.lastIndex = 0;
+            let match;
+            while ((match = XML_STRING.exec(text))) {
+              const at = match.index;
+              const commented = comments.some(function (range) {
+                return at >= range[0] && at < range[1];
+              });
+              if (commented || entries.has(match[1])) {
+                continue;
+              }
+              const raw = match[3];
+              const start = at + match[0].indexOf('>') + 1;
+              let reason = '';
+              if (/translatable\s*=\s*"false"/.test(match[2])) {
+                reason = 'not translatable';
+              } else if (raw.indexOf('<') !== -1) {
+                reason = 'has markup';
+              } else if (/^\s*@/.test(raw)) {
+                reason = 'references another resource';
+              } else if (/^\s*"[\s\S]*"\s*$/.test(raw)) {
+                reason = 'quoted value';
+              }
+              entries.set(match[1], {
+                value: unescapeAndroid(raw),
+                start: start,
+                end: start + raw.length,
+                reason: reason,
+              });
+            }
+            return { text: text, entries: entries };
+          },
+          write: function (parsed, updates, additions) {
+            const edits = [];
+            updates.forEach(function (value, key) {
+              const entry = parsed.entries.get(key);
+              edits.push([entry.start, entry.end, escapeAndroid(value)]);
+            });
+            edits.sort(function (a, b) {
+              return b[0] - a[0];
+            });
+            let text = parsed.text;
+            for (const edit of edits) {
+              text = text.slice(0, edit[0]) + edit[2] + text.slice(edit[1]);
+            }
+            const errors = [];
+            if (additions.length > 0) {
+              const end = text.lastIndexOf('</resources>');
+              if (end === -1) {
+                errors.push('the file has no </resources>, so new strings were not added');
+              } else {
+                const indentMatch = /\n([ \t]+)<string\b/.exec(text);
+                const indent = indentMatch ? indentMatch[1] : '    ';
+                let before = text.slice(0, end);
+                if (!before.endsWith('\n')) {
+                  before += '\n';
+                }
+                const block =
+                  '\n' +
+                  indent +
+                  '<!-- ' +
+                  ADDED_MARK +
+                  ' -->\n' +
+                  additions
+                    .map(function (pair) {
+                      return (
+                        indent + '<string name="' + pair[0] + '">' + escapeAndroid(pair[1]) + '</string>'
+                      );
+                    })
+                    .join('\n') +
+                  '\n';
+                text = before + block + text.slice(end);
+              }
+            }
+            return { text: text, errors: errors };
+          },
+        };
+
+        // ---------------------------------------------------------------- Web JSON (nested)
+
+        function jsonLayout(text) {
+          const indent = /\n([ \t]+)"/.exec(text);
+          return { indent: indent ? indent[1] : '  ', newline: text.endsWith('\n') ? '\n' : '' };
+        }
+
+        const jsonFormat = {
+          id: 'json',
+          codeSyntax: 'WEB',
+          placeholder: BRACES,
+          validKey: function (key) {
+            return /^[^.]+(\.[^.]+)*$/.test(key) && key.trim() === key;
+          },
+          parse: function (text) {
+            const root = JSON.parse(text);
+            const entries = new Map();
+            (function walk(node, prefix) {
+              for (const name of Object.keys(node)) {
+                const value = node[name];
+                if (value && typeof value === 'object' && !Array.isArray(value)) {
+                  walk(value, prefix + name + '.');
+                } else if (typeof value === 'string') {
+                  entries.set(prefix + name, { value: value, reason: '' });
+                }
+              }
+            })(root, '');
+            return { text: text, entries: entries };
+          },
+          write: function (parsed, updates, additions) {
+            const root = JSON.parse(parsed.text);
+            const errors = [];
+            function set(key, value) {
+              const path = key.split('.');
+              let node = root;
+              for (let index = 0; index < path.length - 1; index += 1) {
+                const next = node[path[index]];
+                if (next === undefined) {
+                  node[path[index]] = {};
+                } else if (!next || typeof next !== 'object' || Array.isArray(next)) {
+                  errors.push(
+                    '"' + key + '" was not added: "' + path.slice(0, index + 1).join('.') + '" is text',
+                  );
+                  return;
+                }
+                node = node[path[index]];
+              }
+              const last = path[path.length - 1];
+              if (node[last] && typeof node[last] === 'object') {
+                errors.push('"' + key + '" was not added: it is a group of keys');
+                return;
+              }
+              node[last] = value;
+            }
+            updates.forEach(function (value, key) {
+              set(key, value);
+            });
+            for (const pair of additions) {
+              set(pair[0], pair[1]);
+            }
+            const layout = jsonLayout(parsed.text);
+            return {
+              text: JSON.stringify(root, null, layout.indent) + layout.newline,
+              errors: errors,
+            };
+          },
+        };
+
+        const FORMATS = { strings: stringsFormat, xml: xmlFormat, json: jsonFormat };
+
+        function formatOf(path) {
+          const extension = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+          const format = FORMATS[extension];
+          if (!format) {
+            throw new Error(
+              path + ': unsupported file type. Use .strings (iOS), .xml (Android) or .json (Web).',
+            );
+          }
+          return format;
+        }
+
+        // ---------------------------------------------------------------- Matching
+
+        /**
+         * Builds the new app files of one platform.
+         *
+         * platform: { id, label, referenceLanguage, nameIsKey, codeSyntax, files: { lang: path } }
+         * figma:    the plugin export { modes, variables: [{ name, values, codeSyntax }] }
+         * texts:    { lang: current file text in the app repository }
+         * saved:    { figmaName: [keys] } from keys/<platform>.json
+         *
+         * A Figma string gets its keys from, in order: its code syntax for this platform, the
+         * saved keys, its own name (when nameIsKey and the key exists), or the keys whose
+         * reference-language text is the same as its text. Strings with no key are reported.
+         */
+        function plan(platform, figma, texts, saved) {
+          const languages = Object.keys(platform.files);
+          const format = formatOf(platform.files[languages[0]]);
+          const reference = platform.referenceLanguage || 'en';
+          if (languages.indexOf(reference) === -1) {
+            throw new Error(platform.label + ': files has no "' + reference + '" entry.');
+          }
+          if (figma.modes.indexOf(reference) === -1) {
+            throw new Error(
+              'The collection has no "' +
+                reference +
+                '" mode, the reference language of ' +
+                platform.label +
+                '. Modes: ' +
+                figma.modes.join(', ') +
+                '.',
+            );
+          }
+          const used = languages.filter(function (language) {
+            return figma.modes.indexOf(language) !== -1;
+          });
+          const parsed = {};
+          for (const language of used) {
+            parsed[language] = format.parse(texts[language]);
+          }
+          const referenceEntries = parsed[reference].entries;
+
+          const byText = new Map();
+          referenceEntries.forEach(function (entry, key) {
+            if (entry.reason || format.placeholder.test(entry.value) || !entry.value.trim()) {
+              return;
+            }
+            const id = same(entry.value);
+            if (!byText.has(id)) {
+              byText.set(id, []);
+            }
+            byText.get(id).push(key);
+          });
+
+          const syntaxName = platform.codeSyntax || format.codeSyntax;
+          const report = {
+            updated: [],
+            added: [],
+            skipped: [],
+            conflicts: [],
+            invalid: [],
+            several: [],
+            unmatched: [],
+            missingLanguages: languages.filter(function (language) {
+              return used.indexOf(language) === -1;
+            }),
+            matched: 0,
+          };
+          const updates = {};
+          const additions = {};
+          for (const language of used) {
+            updates[language] = new Map();
+            additions[language] = [];
+          }
+          const keys = {};
+
+          // Where each Figma string gets its keys, strongest source first: code syntax, its
+          // own name (nameIsKey), keys/<platform>.json, then English text. A key that a
+          // stronger source already took is left out of weaker matches.
+          const RANK = { figma: 0, name: 1, saved: 2, text: 3 };
+          const candidates = [];
+          for (const variable of figma.variables) {
+            const referenceText = variable.values[reference] || '';
+            let found = null;
+            let how = '';
+            const syntax = variable.codeSyntax && variable.codeSyntax[syntaxName];
+            if (syntax) {
+              found = syntax
+                .split(',')
+                .map(function (key) {
+                  return key.trim();
+                })
+                .filter(Boolean);
+              how = 'figma';
+            } else if (platform.nameIsKey && referenceEntries.has(variable.name)) {
+              found = [variable.name];
+              how = 'name';
+            } else if (saved[variable.name] && saved[variable.name].length > 0) {
+              found = saved[variable.name].slice();
+              how = 'saved';
+            } else if (referenceText.trim()) {
+              found = byText.get(same(referenceText)) || null;
+              how = 'text';
+            }
+            if (!found || found.length === 0) {
+              if (referenceText.trim()) {
+                report.unmatched.push({ name: variable.name, text: referenceText });
+              }
+              continue;
+            }
+            candidates.push({ variable: variable, keys: found, how: how, rank: RANK[how] });
+          }
+          candidates.sort(function (a, b) {
+            return a.rank - b.rank;
+          });
+
+          const owner = new Map();
+          const assigned = new Map();
+          for (const candidate of candidates) {
+            const variable = candidate.variable;
+            const found = candidate.keys.filter(function (key) {
+              const rank = owner.get(key);
+              return rank === undefined || rank >= candidate.rank;
+            });
+            if (found.length === 0) {
+              continue;
+            }
+            for (const key of found) {
+              owner.set(key, candidate.rank);
+            }
+            report.matched += 1;
+            if (candidate.how === 'text' && found.length > 1) {
+              report.several.push({
+                name: variable.name,
+                text: variable.values[reference] || '',
+                keys: found,
+              });
+            }
+            if (candidate.how === 'saved' || candidate.how === 'text') {
+              keys[variable.name] = found.slice();
+            }
+            for (const key of found) {
+              if (!referenceEntries.has(key) && !format.validKey(key)) {
+                report.invalid.push({ name: variable.name, key: key, reason: 'not a valid key' });
+                continue;
+              }
+              for (const language of used) {
+                const value = clean(variable.values[language] || '');
+                if (!value) {
+                  continue;
+                }
+                const slot = language + '\u0000' + key;
+                const first = assigned.get(slot);
+                if (first) {
+                  if (same(first.value) !== same(value)) {
+                    report.conflicts.push({
+                      key: key,
+                      language: language,
+                      kept: first.name,
+                      ignored: variable.name,
+                    });
+                  }
+                  continue;
+                }
+                assigned.set(slot, { name: variable.name, value: value });
+                const current = parsed[language].entries.get(key);
+                if (!current) {
+                  additions[language].push([key, value]);
+                  report.added.push({ key: key, language: language, value: value, name: variable.name });
+                } else if (current.reason) {
+                  report.skipped.push({ key: key, language: language, reason: current.reason });
+                } else if (format.placeholder.test(current.value)) {
+                  report.skipped.push({ key: key, language: language, reason: 'has placeholders' });
+                } else if (same(current.value) !== same(value)) {
+                  updates[language].set(key, value);
+                  report.updated.push({
+                    key: key,
+                    language: language,
+                    from: current.value,
+                    to: value,
+                    name: variable.name,
+                  });
+                }
+              }
+            }
+          }
+
+          const files = [];
+          for (const language of used) {
+            if (updates[language].size === 0 && additions[language].length === 0) {
+              continue;
+            }
+            const result = format.write(parsed[language], updates[language], additions[language]);
+            for (const error of result.errors) {
+              report.invalid.push({ name: '', key: '', reason: language + ': ' + error });
+            }
+            if (result.text !== texts[language]) {
+              files.push({
+                language: language,
+                path: platform.files[language],
+                before: texts[language],
+                after: result.text,
+              });
+            }
+          }
+          const sortedKeys = {};
+          for (const name of Object.keys(keys).sort()) {
+            sortedKeys[name] = keys[name];
+          }
+          return { files: files, keys: sortedKeys, report: report };
+        }
+
+        // ---------------------------------------------------------------- Report
+
+        function cell(text) {
+          const flat = String(text).replace(/\r?\n/g, ' ⏎ ').replace(/\|/g, '\\|');
+          return flat.length > 120 ? flat.slice(0, 117) + '…' : flat;
+        }
+
+        function table(headers, rows) {
+          if (rows.length === 0) {
+            return '_None._\n';
+          }
+          return (
+            '| ' +
+            headers.join(' | ') +
+            ' |\n|' +
+            headers
+              .map(function () {
+                return ' --- |';
+              })
+              .join('') +
+            '\n' +
+            rows
+              .map(function (row) {
+                return '| ' + row.map(cell).join(' | ') + ' |';
+              })
+              .join('\n') +
+            '\n'
+          );
+        }
+
+        function reportMarkdown(platform, figma, result, keysPath) {
+          const report = result.report;
+          let text =
+            '# ' +
+            platform.label +
+            ' translations from Figma\n\n' +
+            'Figma file **' +
+            figma.source.fileName +
+            '**, collection **' +
+            figma.source.collection +
+            '**. App files read from ' +
+            (platform.repository
+              ? '`' + platform.repository + '` on `' + platform.branch + '`'
+              : '`ready/' + platform.id + '/` in this repository') +
+            '.\n\n' +
+            '| Figma strings with a key | Values updated | Values added | Skipped | Strings without a key |\n' +
+            '| --- | --- | --- | --- | --- |\n' +
+            '| ' +
+            report.matched +
+            ' | ' +
+            report.updated.length +
+            ' | ' +
+            report.added.length +
+            ' | ' +
+            report.skipped.length +
+            ' | ' +
+            report.unmatched.length +
+            ' |\n';
+          if (report.missingLanguages.length > 0) {
+            text +=
+              '\nFigma has no mode for ' +
+              report.missingLanguages.join(', ') +
+              ', so those files were not changed.\n';
+          }
+          text += '\n## Updated\n\n';
+          text += table(
+            ['Language', 'Key', 'Before', 'After'],
+            report.updated.map(function (item) {
+              return [item.language, item.key, item.from, item.to];
+            }),
+          );
+          text += '\n## Added\n\nKeys that a code syntax or `' + keysPath + '` names but the app file lacks.\n\n';
+          text += table(
+            ['Language', 'Key', 'Text', 'Figma string'],
+            report.added.map(function (item) {
+              return [item.language, item.key, item.value, item.name];
+            }),
+          );
+          text +=
+            '\n## Skipped\n\nThe app value has placeholders or markup that Figma text cannot carry. ' +
+            'Change these by hand if needed.\n\n';
+          text += table(
+            ['Language', 'Key', 'Reason'],
+            report.skipped.map(function (item) {
+              return [item.language, item.key, item.reason];
+            }),
+          );
+          if (report.conflicts.length > 0) {
+            text +=
+              '\n## Conflicts\n\nTwo Figma strings of the same kind of match give one key ' +
+              'different text. The first one (by name) was kept.\n\n';
+            text += table(
+              ['Language', 'Key', 'Kept', 'Ignored'],
+              report.conflicts.map(function (item) {
+                return [item.language, item.key, item.kept, item.ignored];
+              }),
+            );
+          }
+          if (report.invalid.length > 0) {
+            text += '\n## Problems\n\n';
+            text += table(
+              ['Figma string', 'Key', 'Problem'],
+              report.invalid.map(function (item) {
+                return [item.name, item.key, item.reason];
+              }),
+            );
+          }
+          text +=
+            '\n## Matched to several keys\n\nThe English text is the same as several keys, so it ' +
+            'updates all of them. Remove the wrong keys in `' +
+            keysPath +
+            '`.\n\n';
+          text += table(
+            ['Figma string', 'Text', 'Keys'],
+            report.several.map(function (item) {
+              return [item.name, item.text, item.keys.join(', ')];
+            }),
+          );
+          text +=
+            '\n## Strings without a key\n\nNo ' +
+            platform.label +
+            ' key has this English text. To connect one, add `"<Figma string>": ["<key>"]` to `' +
+            keysPath +
+            '`, or set the ' +
+            (platform.codeSyntax || formatOf(platform.files[Object.keys(platform.files)[0]]).codeSyntax) +
+            ' code syntax of the variable in Figma. A key the app does not have yet is added to its files.\n\n';
+          text += table(
+            ['Figma string', 'English text'],
+            report.unmatched.map(function (item) {
+              return [item.name, item.text];
+            }),
+          );
+          return text;
+        }
+
+        return {
+          plan: plan,
+          reportMarkdown: reportMarkdown,
+          formatOf: formatOf,
+          formats: FORMATS,
+          same: same,
+        };
+      })();
+    </script>
+
     <script>
-      const PROJECT_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
       const API = 'https://api.github.com';
       const RAW = 'application/vnd.github.raw+json';
-      const LIST_LIMIT = 40;
-      /** Strings that no section of the page uses. */
-      const UNSORTED = '_unsorted';
+      const CONFIG_FILE = 'platforms.json';
+      /** Start of an app file that is not in the repository yet. */
+      const EMPTY_FILE = {
+        strings: '',
+        xml: '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n</resources>\n',
+        json: '{}\n',
+      };
 
       const repositoryInput = document.getElementById('repository');
-      const projectInput = document.getElementById('project');
-      const pageSelect = document.getElementById('page');
       const tokenInput = document.getElementById('token');
       const syncButton = document.getElementById('sync');
       const downloadButton = document.getElementById('download');
@@ -182,165 +869,520 @@
         return JSON.stringify(data, null, 2) + '\n';
       }
 
-      function toBase64(text) {
-        const bytes = new TextEncoder().encode(text);
-        let binary = '';
-        for (let index = 0; index < bytes.length; index += 0x8000) {
-          binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
+      async function github(method, path, body, accept) {
+        const response = await fetch(API + path, {
+          method: method,
+          headers: {
+            Authorization: 'Bearer ' + tokenInput.value.trim(),
+            Accept: accept || 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'Content-Type': 'application/json',
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (response.status === 404 && method === 'GET') {
+          return null;
         }
-        return btoa(binary);
-      }
-
-      /** SHA-1 of bytes, as hex. Used for git blob ids, so unchanged files are not uploaded. */
-      function sha1(bytes) {
-        const length = bytes.length;
-        const words = new Uint32Array((((length + 8) >> 6) + 1) * 16);
-        for (let index = 0; index < length; index += 1) {
-          words[index >> 2] |= bytes[index] << (24 - (index % 4) * 8);
-        }
-        words[length >> 2] |= 0x80 << (24 - (length % 4) * 8);
-        words[words.length - 1] = length * 8;
-        const w = new Uint32Array(80);
-        let h0 = 0x67452301;
-        let h1 = 0xefcdab89;
-        let h2 = 0x98badcfe;
-        let h3 = 0x10325476;
-        let h4 = 0xc3d2e1f0;
-        for (let block = 0; block < words.length; block += 16) {
-          for (let t = 0; t < 80; t += 1) {
-            if (t < 16) {
-              w[t] = words[block + t];
-            } else {
-              const x = w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16];
-              w[t] = (x << 1) | (x >>> 31);
-            }
+        if (!response.ok) {
+          let detail = response.statusText;
+          try {
+            detail = (await response.json()).message || detail;
+          } catch (ignored) {
+            // Keep the status text.
           }
-          let a = h0;
-          let b = h1;
-          let c = h2;
-          let d = h3;
-          let e = h4;
-          for (let t = 0; t < 80; t += 1) {
-            let f;
-            let k;
-            if (t < 20) {
-              f = (b & c) | (~b & d);
-              k = 0x5a827999;
-            } else if (t < 40) {
-              f = b ^ c ^ d;
-              k = 0x6ed9eba1;
-            } else if (t < 60) {
-              f = (b & c) | (b & d) | (c & d);
-              k = 0x8f1bbcdc;
-            } else {
-              f = b ^ c ^ d;
-              k = 0xca62c1d6;
-            }
-            const next = (((a << 5) | (a >>> 27)) + f + e + k + w[t]) >>> 0;
-            e = d;
-            d = c;
-            c = (b << 30) | (b >>> 2);
-            b = a;
-            a = next;
+          if (response.status === 401) {
+            throw new Error('GitHub rejected the token (401). Create a new token and try again.');
           }
-          h0 = (h0 + a) >>> 0;
-          h1 = (h1 + b) >>> 0;
-          h2 = (h2 + c) >>> 0;
-          h3 = (h3 + d) >>> 0;
-          h4 = (h4 + e) >>> 0;
+          if (response.status === 403 || response.status === 404) {
+            throw new Error(
+              'The token is not allowed to ' +
+                method +
+                ' ' +
+                path +
+                ' (' +
+                response.status +
+                ': ' +
+                detail +
+                '). See "GitHub token" in the README for the permissions it needs.',
+            );
+          }
+          throw new Error(method + ' ' + path + ' failed: ' + response.status + ' ' + detail);
         }
-        return [h0, h1, h2, h3, h4]
-          .map(function (value) {
-            return (value >>> 0).toString(16).padStart(8, '0');
-          })
-          .join('');
+        if (accept === RAW) {
+          return response.text();
+        }
+        return response.status === 204 ? null : response.json();
       }
 
-      /** The id git gives a file with this text: sha1("blob <size>\0<bytes>"). */
-      function gitBlobSha(text) {
-        const body = new TextEncoder().encode(text);
-        const header = new TextEncoder().encode('blob ' + body.length + '\0');
-        const bytes = new Uint8Array(header.length + body.length);
-        bytes.set(header, 0);
-        bytes.set(body, header.length);
-        return sha1(bytes);
+      function contentsPath(repository, path, branch) {
+        return (
+          '/repos/' +
+          repository +
+          '/contents/' +
+          path.split('/').map(encodeURIComponent).join('/') +
+          '?ref=' +
+          encodeURIComponent(branch)
+        );
       }
 
-      /** File name of a section: "01 · Onboarding & Auth" becomes "01-onboarding-auth". */
-      function slugify(name, id, used) {
-        let slug = name
-          .normalize('NFKD')
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-+|-+$/g, '');
-        if (!slug) {
-          slug = 'section-' + id.replace(/[^0-9]+/g, '-');
+      function readText(repository, path, branch) {
+        return github('GET', contentsPath(repository, path, branch), null, RAW);
+      }
+
+      function timestamp() {
+        const iso = new Date().toISOString();
+        return iso.slice(0, 10).replace(/-/g, '') + '-' + iso.slice(11, 19).replace(/:/g, '');
+      }
+
+      function slug(text) {
+        return (
+          text
+            .normalize('NFKD')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'figma'
+        );
+      }
+
+      /** Checks one platform entry of platforms.json and fills in defaults. */
+      function checkPlatform(project, id, entry) {
+        const where = 'projects/' + project + '/' + CONFIG_FILE + ', platform "' + id + '"';
+        if (!entry || typeof entry !== 'object') {
+          throw new Error(where + ' must be an object.');
         }
-        let unique = slug;
-        for (let count = 2; used.has(unique); count += 1) {
-          unique = slug + '-' + count;
+        // Without "repository", the app files are kept in this repository, in ready/<platform>/,
+        // so the token needs no access to the app repositories.
+        if (entry.repository !== undefined) {
+          if (!/^[\w.-]+\/[\w.-]+$/.test(entry.repository || '')) {
+            throw new Error(where + ': "repository" must look like owner/name.');
+          }
+          if (!entry.branch) {
+            throw new Error(where + ': "branch" is missing.');
+          }
         }
-        used.add(unique);
-        return unique;
+        const files = entry.files || {};
+        const languages = Object.keys(files);
+        if (languages.length === 0) {
+          throw new Error(where + ': "files" must map each language to a path.');
+        }
+        const format = Core.formatOf(files[languages[0]]);
+        for (const language of languages) {
+          if (Core.formatOf(files[language]) !== format) {
+            throw new Error(where + ': all files must have the same type.');
+          }
+        }
+        return {
+          id: id,
+          label: entry.label || id,
+          figmaFile: entry.figmaFile,
+          repository: entry.repository || '',
+          branch: entry.repository ? entry.branch : '',
+          referenceLanguage: entry.referenceLanguage || 'en',
+          nameIsKey: entry.nameIsKey === true,
+          codeSyntax: entry.codeSyntax || '',
+          files: files,
+        };
       }
 
       /**
-       * The files of one export: strings.json with every string, and sections/<slug>.json with the
-       * strings each section uses. Strings in several sections are in each of their files.
+       * Finds the project and platforms of this Figma file: the platforms in
+       * projects/<project>/platforms.json whose "figmaFile" is the open file's name.
        */
-      function buildFiles(data, sections) {
-        const byName = new Map();
-        for (const variable of data.variables) {
-          byName.set(variable.name, variable);
-        }
-        const files = [{ name: 'strings.json', text: serialise(data), count: data.variables.length }];
-        const used = new Set([UNSORTED]);
-        const placed = new Set();
-        const sorted = sections.slice().sort(function (a, b) {
-          return a.name.localeCompare(b.name);
-        });
-        function sectionFile(slug, source, names) {
-          const variables = names
-            .map(function (name) {
-              return byName.get(name);
-            })
-            .filter(Boolean);
-          return {
-            name: 'sections/' + slug + '.json',
-            section: source.section,
-            count: variables.length,
-            text: serialise({
-              $comment: data.$comment,
-              formatVersion: data.formatVersion,
-              source: Object.assign({}, data.source, source),
-              modes: data.modes,
-              variables: variables,
-            }),
-          };
-        }
-        for (const section of sorted) {
-          if (section.names.length === 0) {
+      async function findPlatforms(repository, branch, fileName) {
+        const entries = await github('GET', contentsPath(repository, 'projects', branch));
+        const projects = (entries || [])
+          .filter(function (entry) {
+            return entry.type === 'dir';
+          })
+          .map(function (entry) {
+            return entry.name;
+          });
+        const known = [];
+        for (const project of projects) {
+          const text = await readText(repository, 'projects/' + project + '/' + CONFIG_FILE, branch);
+          if (text === null) {
             continue;
           }
-          const slug = slugify(section.name, section.id, used);
-          for (const name of section.names) {
-            placed.add(name);
+          let config;
+          try {
+            config = JSON.parse(text);
+          } catch (error) {
+            throw new Error('projects/' + project + '/' + CONFIG_FILE + ' is not valid JSON.');
           }
-          files.push(
-            sectionFile(slug, { section: section.name, sectionId: section.id }, section.names),
+          const platforms = [];
+          for (const id of Object.keys(config.platforms || {})) {
+            const platform = checkPlatform(project, id, config.platforms[id]);
+            known.push(project + ': ' + platform.label + ' ← "' + platform.figmaFile + '"');
+            // "Mazaady web", "mazaady-web" and "Mazaady Web" are the same file name here.
+            if (slug(String(platform.figmaFile || '')) === slug(fileName)) {
+              platforms.push(platform);
+            }
+          }
+          if (platforms.length > 0) {
+            return { project: project, platforms: platforms };
+          }
+        }
+        if (known.length === 0) {
+          throw new Error(
+            'No projects/<project>/' +
+              CONFIG_FILE +
+              ' on branch ' +
+              branch +
+              ' of ' +
+              repository +
+              '. Add one (see the README, Configuration) and merge it into ' +
+              branch +
+              '.',
           );
         }
-        const rest = data.variables
-          .map(function (variable) {
-            return variable.name;
-          })
-          .filter(function (name) {
-            return !placed.has(name);
-          });
-        if (rest.length > 0) {
-          files.push(sectionFile(UNSORTED, { section: null, sectionId: null }, rest));
+        throw new Error(
+          'No platform in ' +
+            repository +
+            ' uses the Figma file "' +
+            fileName +
+            '". Set "figmaFile" in projects/<project>/' +
+            CONFIG_FILE +
+            ' to this file name. Configured: ' +
+            (known.join('; ') || 'none') +
+            '.',
+        );
+      }
+
+      /**
+       * Reads the app files and the saved keys, and builds the new files of every platform of
+       * this Figma file. Nothing is written.
+       */
+      async function prepare(data) {
+        const repository = repositoryInput.value.trim();
+        if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) {
+          throw new Error('Translations repository must look like owner/name.');
         }
-        return files;
+        if (!tokenInput.value.trim()) {
+          throw new Error('Paste a GitHub token first.');
+        }
+        post({ type: 'save-settings', token: tokenInput.value.trim(), repository: repository });
+
+        write('Reading ' + repository + '…');
+        const repo = await github('GET', '/repos/' + repository);
+        if (!repo) {
+          throw new Error(repository + ' was not found, or the token cannot see it.');
+        }
+        const branch = repo.default_branch;
+        const found = await findPlatforms(repository, branch, data.source.fileName);
+        const folder = 'projects/' + found.project + '/';
+        write(
+          'Project ' +
+            found.project +
+            ': ' +
+            found.platforms
+              .map(function (platform) {
+                return platform.label;
+              })
+              .join(', ') +
+            '.',
+        );
+
+        const results = [];
+        for (const platform of found.platforms) {
+          const readyFolder = folder + 'ready/' + platform.id + '/';
+          write(
+            'Reading ' +
+              platform.label +
+              ' files from ' +
+              (platform.repository
+                ? platform.repository + ' (' + platform.branch + ')'
+                : repository + '/' + readyFolder) +
+              '…',
+          );
+          const texts = {};
+          const missing = [];
+          for (const language of Object.keys(platform.files)) {
+            const path = platform.files[language];
+            if (!platform.repository) {
+              const kept = await readText(repository, readyFolder + path, branch);
+              if (kept === null) {
+                missing.push(readyFolder + path);
+              }
+              texts[language] = kept === null ? EMPTY_FILE[Core.formatOf(path).id] : kept;
+              continue;
+            }
+            const text = await readText(platform.repository, path, platform.branch);
+            if (text === null) {
+              throw new Error(
+                'Cannot read ' +
+                  path +
+                  ' from ' +
+                  platform.repository +
+                  ' on ' +
+                  platform.branch +
+                  '. Check the path in ' +
+                  CONFIG_FILE +
+                  ', and that the token can read ' +
+                  platform.repository +
+                  ' (Contents: read-only).',
+              );
+            }
+            texts[language] = text;
+          }
+          if (missing.length > 0) {
+            write(
+              'Not in the repository yet, starting empty: ' +
+                missing.join(', ') +
+                '. Put the app files there to keep their other keys.',
+            );
+          }
+          const keysPath = folder + 'keys/' + platform.id + '.json';
+          const savedText = await readText(repository, keysPath, branch);
+          let saved = {};
+          if (savedText) {
+            try {
+              saved = JSON.parse(savedText).keys || {};
+            } catch (error) {
+              throw new Error(keysPath + ' is not valid JSON.');
+            }
+          }
+          const result = Core.plan(platform, data, texts, saved);
+          const keysText = serialise({
+            $comment:
+              'Figma string name -> ' +
+              platform.label +
+              ' keys. The Figma Translations Sync plugin adds matches it finds by English text. ' +
+              'Edit a line to fix a match, or add one to give a Figma string a key.',
+            keys: result.keys,
+          });
+          const report = result.report;
+          write(
+            platform.label +
+              ': ' +
+              report.matched +
+              ' strings with a key, ' +
+              report.updated.length +
+              ' values updated, ' +
+              report.added.length +
+              ' added, ' +
+              report.skipped.length +
+              ' skipped, ' +
+              report.unmatched.length +
+              ' without a key.',
+          );
+          results.push({
+            platform: platform,
+            result: result,
+            keysPath: keysPath,
+            keysText: keysText,
+            keysChanged: keysText !== savedText,
+            reportPath: folder + 'reports/' + platform.id + '.md',
+            reportText: Core.reportMarkdown(platform, data, result, keysPath),
+            readyFolder: readyFolder,
+          });
+        }
+        return {
+          repository: repository,
+          branch: branch,
+          project: found.project,
+          folder: folder,
+          results: results,
+        };
+      }
+
+      function appPlace(platform) {
+        return platform.repository
+          ? '`' + platform.repository + '` (`' + platform.branch + '`)'
+          : 'kept here';
+      }
+
+      function pullRequestBody(prepared, data, skipped, changesUrl, branchName) {
+        const base = 'https://github.com/' + prepared.repository + '/tree/' + branchName + '/';
+        let body =
+          'Translations from the Figma file **' +
+          data.source.fileName +
+          '** (collection **' +
+          data.source.collection +
+          '**), as ready-to-copy app files.\n\n' +
+          '| Platform | App files | Files | Updated | Added | Skipped | Without a key |\n' +
+          '| --- | --- | --- | --- | --- | --- | --- |\n';
+        for (const item of prepared.results) {
+          const report = item.result.report;
+          body +=
+            '| ' +
+            item.platform.label +
+            ' | ' +
+            appPlace(item.platform) +
+            ' | ' +
+            item.result.files.length +
+            ' | ' +
+            report.updated.length +
+            ' | ' +
+            report.added.length +
+            ' | ' +
+            report.skipped.length +
+            ' | ' +
+            report.unmatched.length +
+            ' |\n';
+        }
+        if (changesUrl) {
+          body += '\n**What changed in the app files:** ' + changesUrl + '\n';
+        }
+        body += '\n## How to use\n';
+        for (const item of prepared.results) {
+          if (item.result.files.length === 0) {
+            body += '\n**' + item.platform.label + ':** nothing to change.\n';
+            continue;
+          }
+          body +=
+            '\n**' +
+            item.platform.label +
+            '** — copy each file over the same path in ' +
+            (item.platform.repository
+              ? '`' + item.platform.repository + '` (branch `' + item.platform.branch + '`)'
+              : 'the ' + item.platform.label + ' app') +
+            ':\n\n';
+          for (const file of item.result.files) {
+            body += '- [`' + file.path + '`](' + base + item.readyFolder + file.path + ')\n';
+          }
+          body +=
+            '\nOr from the root of the app repository:\n\n```bash\ncp -R <path-to-this-repository>/' +
+            item.readyFolder +
+            '. .\n```\n';
+        }
+        body += '\n## Details\n\n';
+        for (const item of prepared.results) {
+          body +=
+            '- [' +
+            item.platform.label +
+            ' report](' +
+            base +
+            item.reportPath +
+            '): every updated value, skipped key and Figma string without a key.\n';
+        }
+        const kept = prepared.results.some(function (item) {
+          return !item.platform.repository;
+        });
+        body += kept
+          ? '\nThe files in `ready/` are the app translation files kept in this repository, with the ' +
+            'Figma text applied. If the app file changed since it was last copied here, copy only the ' +
+            'changes shown in **Files changed**, then put the app file in `ready/` so the next sync ' +
+            'starts from it. Merge this pull request after copying.\n'
+          : '\nThe files start from the app files on their branch when this pull request was opened, ' +
+            'so copy them soon. Merge this pull request after copying: it keeps the key matches in `' +
+            prepared.folder +
+            'keys/` for the next sync.\n';
+        if (skipped.length > 0) {
+          body += '\nSkipped non-text variables: ' + skipped.join(', ') + '.\n';
+        }
+        return body;
+      }
+
+      async function commitTree(base, parentSha, files, message) {
+        const parent = await github('GET', base + '/git/commits/' + parentSha);
+        const tree = await github('POST', base + '/git/trees', {
+          base_tree: parent.tree.sha,
+          tree: files.map(function (file) {
+            return { path: file.path, mode: '100644', type: 'blob', content: file.text };
+          }),
+        });
+        return github('POST', base + '/git/commits', {
+          message: message,
+          tree: tree.sha,
+          parents: [parentSha],
+        });
+      }
+
+      async function openPullRequest(data, skipped) {
+        const prepared = await prepare(data);
+        const changed = prepared.results.filter(function (item) {
+          return item.result.files.length > 0 || item.keysChanged;
+        });
+        if (changed.length === 0) {
+          write('No changes: the app files already have these translations.');
+          post({ type: 'notify', text: 'Translations are already up to date.' });
+          return;
+        }
+
+        const base = '/repos/' + prepared.repository;
+        const head = await github(
+          'GET',
+          base + '/git/ref/heads/' + encodeURIComponent(prepared.branch),
+        );
+        const stamp = timestamp();
+        const opened = [];
+        // One pull request per platform, so each app team reviews and merges its own.
+        for (const item of changed) {
+          const pull = await openPlatformPullRequest(prepared, item, head.object.sha, stamp, data, skipped);
+          write(item.platform.label + ' pull request opened:');
+          writeLink(pull.html_url);
+          opened.push('#' + pull.number);
+        }
+        const unchanged = prepared.results.filter(function (item) {
+          return changed.indexOf(item) === -1;
+        });
+        for (const item of unchanged) {
+          write(item.platform.label + ': no changes, no pull request.');
+        }
+        post({
+          type: 'notify',
+          text: (opened.length === 1 ? 'Pull request ' : 'Pull requests ') + opened.join(', ') + ' opened.',
+        });
+      }
+
+      /** Opens the pull request of one platform, on its own branch. */
+      async function openPlatformPullRequest(prepared, item, mainSha, stamp, data, skipped) {
+        const base = '/repos/' + prepared.repository;
+        const platform = item.platform;
+        write('Creating the ' + platform.label + ' pull request…');
+
+        // When the files come from the app repository: commit 1 has them as they are now and
+        // commit 2 the Figma text, so the diff of commit 2 shows exactly what changes in the app.
+        // Files kept in this repository are already the baseline.
+        const before = [];
+        const after = [];
+        for (const file of item.result.files) {
+          if (platform.repository) {
+            before.push({ path: item.readyFolder + file.path, text: file.before });
+          }
+          after.push({ path: item.readyFolder + file.path, text: file.after });
+        }
+        after.push({ path: item.keysPath, text: item.keysText });
+        after.push({ path: item.reportPath, text: item.reportText });
+
+        let parentSha = mainSha;
+        if (before.length > 0) {
+          const baseline = await commitTree(
+            base,
+            parentSha,
+            before,
+            'chore(' + prepared.project + '): current ' + platform.label + ' translation files (' + stamp + ')',
+          );
+          parentSha = baseline.sha;
+        }
+        const commit = await commitTree(
+          base,
+          parentSha,
+          after,
+          'feat(' +
+            prepared.project +
+            '): ' +
+            platform.label +
+            ' translations from Figma "' +
+            data.source.fileName +
+            '" (' +
+            stamp +
+            ')',
+        );
+        const branchName = 'figma-sync/' + prepared.project + '/' + platform.id + '-' + stamp;
+        await github('POST', base + '/git/refs', {
+          ref: 'refs/heads/' + branchName,
+          sha: commit.sha,
+        });
+        const changesUrl =
+          before.length > 0 ? 'https://github.com/' + prepared.repository + '/commit/' + commit.sha : '';
+        const single = Object.assign({}, prepared, { results: [item] });
+        return github('POST', base + '/pulls', {
+          title: platform.label + ' translations from Figma "' + data.source.fileName + '" (' + stamp + ')',
+          head: branchName,
+          base: prepared.branch,
+          body: pullRequestBody(single, data, skipped, changesUrl, branchName),
+        });
       }
 
       /** A ZIP archive (stored, not compressed) of { name, text } files. */
@@ -403,339 +1445,35 @@
         return new Blob(parts.concat(central, [end.buffer]), { type: 'application/zip' });
       }
 
-      async function github(method, path, body, accept) {
-        const response = await fetch(API + path, {
-          method: method,
-          headers: {
-            Authorization: 'Bearer ' + tokenInput.value.trim(),
-            Accept: accept || 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-            'Content-Type': 'application/json',
-          },
-          body: body ? JSON.stringify(body) : undefined,
-        });
-        if (response.status === 404 && method === 'GET') {
-          return null;
-        }
-        if (!response.ok) {
-          let detail = response.statusText;
-          try {
-            detail = (await response.json()).message || detail;
-          } catch (ignored) {
-            // Keep the status text.
+      async function download(data) {
+        const prepared = await prepare(data);
+        const files = [];
+        for (const item of prepared.results) {
+          for (const file of item.result.files) {
+            files.push({ name: item.platform.id + '/' + file.path, text: file.after });
           }
-          if (response.status === 401) {
-            throw new Error('GitHub rejected the token (401). Create a new token and try again.');
-          }
-          if (response.status === 403 || response.status === 404) {
-            throw new Error(
-              'The token cannot write to this repository (' +
-                response.status +
-                ': ' +
-                detail +
-                '). It needs Contents and Pull requests: read and write.',
-            );
-          }
-          throw new Error(method + ' ' + path + ' failed: ' + response.status + ' ' + detail);
+          files.push({ name: 'reports/' + item.platform.id + '.md', text: item.reportText });
+          files.push({ name: 'keys/' + item.platform.id + '.json', text: item.keysText });
         }
-        if (accept === RAW) {
-          return response.text();
-        }
-        return response.status === 204 ? null : response.json();
-      }
-
-      /** Names added, changed and removed between two exports, compared by variable name. */
-      function compare(previous, next) {
-        const before = new Map();
-        for (const variable of previous ? previous.variables : []) {
-          before.set(variable.name, JSON.stringify(variable.values));
-        }
-        const added = [];
-        const changed = [];
-        const after = new Set();
-        for (const variable of next.variables) {
-          after.add(variable.name);
-          if (!before.has(variable.name)) {
-            added.push(variable.name);
-          } else if (before.get(variable.name) !== JSON.stringify(variable.values)) {
-            changed.push(variable.name);
-          }
-        }
-        const removed = Array.from(before.keys()).filter(function (name) {
-          return !after.has(name);
-        });
-        return { added: added, changed: changed, removed: removed };
-      }
-
-      function listSection(title, names) {
-        if (names.length === 0) {
-          return '';
-        }
-        const lines = names.slice(0, LIST_LIMIT).map(function (name) {
-          return '- `' + name.replace(/`/g, "'") + '`';
-        });
-        if (names.length > LIST_LIMIT) {
-          lines.push('- … and ' + (names.length - LIST_LIMIT) + ' more');
-        }
-        return '\n### ' + title + ' (' + names.length + ')\n\n' + lines.join('\n') + '\n';
-      }
-
-      function timestamp() {
-        const iso = new Date().toISOString();
-        return iso.slice(0, 10).replace(/-/g, '') + '-' + iso.slice(11, 19).replace(/:/g, '');
-      }
-
-      function exportFolder(project) {
-        return 'projects/' + project + '/figma/';
-      }
-
-      function exportPath(project) {
-        return exportFolder(project) + 'strings.json';
-      }
-
-      /** Files already in projects/<project>/figma/sections/, by name, with their blob ids. */
-      async function listSectionFiles(base, project, branch) {
-        const entries = await github(
-          'GET',
-          base +
-            '/contents/' +
-            exportFolder(project) +
-            'sections?ref=' +
-            encodeURIComponent(branch),
-        );
-        const files = new Map();
-        for (const entry of Array.isArray(entries) ? entries : []) {
-          if (entry.type === 'file') {
-            files.set('sections/' + entry.name, entry.sha);
-          }
-        }
-        return files;
-      }
-
-      /** Project folders of the repository: the directories in projects/. */
-      async function listProjects(base, branch) {
-        const entries = await github(
-          'GET',
-          base + '/contents/projects?ref=' + encodeURIComponent(branch),
-        );
-        return (entries || [])
-          .filter(function (entry) {
-            return entry.type === 'dir';
-          })
-          .map(function (entry) {
-            return entry.name;
-          });
-      }
-
-      function pullRequestBody(project, isNew, data, changes, files, skipped) {
-        let body =
-          'Translations of project **' +
-          project +
-          '** exported from the Figma file **' +
-          data.source.fileName +
-          '**, collection **' +
-          data.source.collection +
-          '**: ' +
-          data.variables.length +
-          ' strings in ' +
-          data.modes.join(', ') +
-          ', split by the sections of the page **' +
-          data.source.page +
-          '**.\n\nThe files are in `' +
-          exportFolder(project) +
-          '`. If the repository has a workflow that converts them, it runs on this branch. ' +
-          'Merge after the checks pass.\n';
-        if (isNew) {
-          body +=
-            '\n> [!NOTE]\n> `projects/' +
-            project +
-            '/` is a new project. Add any setup the repository needs for it before merging.\n';
-        }
-        if (changes.removed.length > 0) {
-          body +=
-            '\n> [!WARNING]\n> Removed or renamed strings break app code that still uses their ' +
-            'keys. Check with the developers before merging.\n';
-        }
-        body += listSection('Added', changes.added);
-        body += listSection('Changed', changes.changed);
-        body += listSection('Removed', changes.removed);
-        body += listSection('Section files added', files.added);
-        body += listSection('Section files changed', files.changed);
-        body += listSection('Section files deleted (section removed or renamed)', files.deleted);
-        if (skipped.length > 0) {
-          body += '\nSkipped non-text variables: ' + skipped.join(', ') + '.\n';
-        }
-        return body;
-      }
-
-      async function openPullRequest(data, sections, skipped) {
-        const repository = repositoryInput.value.trim();
-        if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) {
-          throw new Error('Repository must look like owner/name.');
-        }
-        const project = projectInput.value.trim();
-        if (!PROJECT_PATTERN.test(project)) {
-          throw new Error(
-            'Project must be a folder name in projects/: lower-case letters, digits and hyphens.',
-          );
-        }
-        if (!tokenInput.value.trim()) {
-          throw new Error('Paste a GitHub token first.');
-        }
-        post({
-          type: 'save-settings',
-          token: tokenInput.value.trim(),
-          repository: repository,
-          project: project,
-        });
-
-        const base = '/repos/' + repository;
-        write('Reading ' + repository + '…');
-        const repo = await github('GET', base);
-        if (!repo) {
-          throw new Error(repository + ' was not found, or the token cannot see it.');
-        }
-        const branch = repo.default_branch;
-        const head = await github('GET', base + '/git/ref/heads/' + encodeURIComponent(branch));
-        const headSha = head.object.sha;
-
-        const projects = await listProjects(base, branch);
-        const isNew = projects.indexOf(project) === -1;
-        if (isNew) {
-          write(
-            'Project "' +
-              project +
-              '" is new in ' +
-              repository +
-              ' (existing: ' +
-              (projects.join(', ') || 'none') +
-              '). The pull request creates projects/' +
-              project +
-              '/.',
-          );
-        }
-        const folder = exportFolder(project);
-        const files = buildFiles(data, sections);
-        const existing = await listSectionFiles(base, project, branch);
-        const previousText = await github(
-          'GET',
-          base + '/contents/' + exportPath(project) + '?ref=' + encodeURIComponent(branch),
-          null,
-          RAW,
-        );
-        if (previousText !== null) {
-          existing.set('strings.json', gitBlobSha(previousText));
-        }
-
-        const upload = files.filter(function (file) {
-          return existing.get(file.name) !== gitBlobSha(file.text);
-        });
-        const keep = new Set(
-          files.map(function (file) {
-            return file.name;
-          }),
-        );
-        const deleted = Array.from(existing.keys()).filter(function (name) {
-          return !keep.has(name);
-        });
-        if (upload.length === 0 && deleted.length === 0) {
-          write('No changes: GitHub already has these ' + project + ' translations.');
-          post({ type: 'notify', text: 'Translations are already up to date.' });
-          return;
-        }
-
-        let previous = null;
-        try {
-          previous = previousText ? JSON.parse(previousText) : null;
-        } catch (ignored) {
-          previous = null;
-        }
-        const changes = compare(previous, data);
-        const fileChanges = { added: [], changed: [], deleted: deleted };
-        for (const file of upload) {
-          if (file.name !== 'strings.json') {
-            (existing.has(file.name) ? fileChanges.changed : fileChanges.added).push(file.name);
-          }
-        }
-        write(
-          changes.added.length +
-            ' strings added, ' +
-            changes.changed.length +
-            ' changed, ' +
-            changes.removed.length +
-            ' removed. ' +
-            upload.length +
-            ' files to upload, ' +
-            deleted.length +
-            ' to delete.',
-        );
-
-        write('Uploading…');
-        const tree = [];
-        for (const file of upload) {
-          const blob = await github('POST', base + '/git/blobs', {
-            content: toBase64(file.text),
-            encoding: 'base64',
-          });
-          tree.push({ path: folder + file.name, mode: '100644', type: 'blob', sha: blob.sha });
-        }
-        for (const name of deleted) {
-          tree.push({ path: folder + name, mode: '100644', type: 'blob', sha: null });
-        }
-        const headCommit = await github('GET', base + '/git/commits/' + headSha);
-        const newTree = await github('POST', base + '/git/trees', {
-          base_tree: headCommit.tree.sha,
-          tree: tree,
-        });
-        const stamp = timestamp();
-        const commit = await github('POST', base + '/git/commits', {
-          message: 'feat(' + project + '): sync translations from Figma (' + stamp + ')',
-          tree: newTree.sha,
-          parents: [headSha],
-        });
-        const newBranch = 'figma-sync/' + project + '/' + stamp;
-        await github('POST', base + '/git/refs', {
-          ref: 'refs/heads/' + newBranch,
-          sha: commit.sha,
-        });
-        const pull = await github('POST', base + '/pulls', {
-          title: 'Sync ' + project + ' translations from Figma (' + stamp + ')',
-          head: newBranch,
-          base: branch,
-          body: pullRequestBody(project, isNew, data, changes, fileChanges, skipped),
-        });
-        write('Pull request opened:');
-        writeLink(pull.html_url);
-        post({ type: 'notify', text: 'Pull request #' + pull.number + ' opened.' });
-      }
-
-      function download(data, sections) {
-        const files = buildFiles(data, sections);
         const anchor = document.createElement('a');
         anchor.href = URL.createObjectURL(zip(files));
-        anchor.download = 'figma-translations.zip';
+        anchor.download = 'translations-' + slug(data.source.fileName) + '.zip';
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
         write(
-          'Downloaded figma-translations.zip with ' +
-            files.length +
-            ' files. Unzip it into ' +
-            exportFolder(projectInput.value.trim() || '<project>') +
-            ' in the repository.',
+          'Downloaded ' +
+            anchor.download +
+            '. Each platform folder holds the changed app files at their path in the app ' +
+            'repository; reports/ lists what changed.',
         );
       }
 
       function startExport(purpose) {
         log.textContent = '';
-        if (!pageSelect.value) {
-          write('Pick a page first.', 'error');
-          return;
-        }
         busy(true);
-        const name = pageSelect.selectedOptions[0].textContent;
-        write('Reading the strings of each section on "' + name + '"…');
-        post({ type: 'export', purpose: purpose, page: pageSelect.value });
+        write('Reading the strings of this file…');
+        post({ type: 'export', purpose: purpose });
       }
 
       syncButton.onclick = function () {
@@ -759,16 +1497,7 @@
         }
         if (message.type === 'settings') {
           repositoryInput.value = message.repository;
-          projectInput.value = message.project;
           tokenInput.value = message.token;
-          pageSelect.textContent = '';
-          for (const page of message.pages) {
-            const option = document.createElement('option');
-            option.value = page.id;
-            option.textContent = page.name;
-            pageSelect.appendChild(option);
-          }
-          pageSelect.value = message.page;
         } else if (message.type === 'error') {
           write(message.message, 'error');
           busy(false);
@@ -780,15 +1509,13 @@
               message.data.modes.join(', ') +
               ' (collection "' +
               message.data.source.collection +
-              '") and ' +
-              message.sections.length +
-              ' sections.',
+              '").',
           );
           try {
             if (message.purpose === 'download') {
-              download(message.data, message.sections);
+              await download(message.data);
             } else {
-              await openPullRequest(message.data, message.sections, message.skipped);
+              await openPullRequest(message.data, message.skipped);
             }
           } catch (error) {
             write(error instanceof Error ? error.message : String(error), 'error');
