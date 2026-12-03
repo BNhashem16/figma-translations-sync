@@ -26,7 +26,8 @@
         font-weight: 600;
         margin: 10px 0 4px;
       }
-      input {
+      input,
+      select {
         box-sizing: border-box;
         width: 100%;
         padding: 6px 8px;
@@ -92,21 +93,24 @@
     </style>
   </head>
   <body>
-    <h1>Mazaady Translations Sync</h1>
+    <h1>Figma Translations Sync</h1>
     <p>
-      Sends the "Strings" variables of this file to GitHub as a pull request. Developers get the
-      translations from the repository, not from Figma.
+      Sends the strings of this file to GitHub as a pull request, one file per section of the
+      page below, so each part of the product has its own translations.
     </p>
 
+    <label for="page">Page</label>
+    <select id="page"></select>
+
     <label for="repository">GitHub repository</label>
-    <input id="repository" autocomplete="off" spellcheck="false" />
+    <input id="repository" autocomplete="off" spellcheck="false" placeholder="owner/name" />
 
     <label for="project">Project</label>
     <input
       id="project"
       autocomplete="off"
       spellcheck="false"
-      placeholder="Folder in projects/, for example mazaady"
+      placeholder="Folder in projects/, for example my-app"
     />
 
     <label for="token">GitHub token</label>
@@ -133,9 +137,12 @@
       const API = 'https://api.github.com';
       const RAW = 'application/vnd.github.raw+json';
       const LIST_LIMIT = 40;
+      /** Strings that no section of the page uses. */
+      const UNSORTED = '_unsorted';
 
       const repositoryInput = document.getElementById('repository');
       const projectInput = document.getElementById('project');
+      const pageSelect = document.getElementById('page');
       const tokenInput = document.getElementById('token');
       const syncButton = document.getElementById('sync');
       const downloadButton = document.getElementById('download');
@@ -182,6 +189,218 @@
           binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
         }
         return btoa(binary);
+      }
+
+      /** SHA-1 of bytes, as hex. Used for git blob ids, so unchanged files are not uploaded. */
+      function sha1(bytes) {
+        const length = bytes.length;
+        const words = new Uint32Array((((length + 8) >> 6) + 1) * 16);
+        for (let index = 0; index < length; index += 1) {
+          words[index >> 2] |= bytes[index] << (24 - (index % 4) * 8);
+        }
+        words[length >> 2] |= 0x80 << (24 - (length % 4) * 8);
+        words[words.length - 1] = length * 8;
+        const w = new Uint32Array(80);
+        let h0 = 0x67452301;
+        let h1 = 0xefcdab89;
+        let h2 = 0x98badcfe;
+        let h3 = 0x10325476;
+        let h4 = 0xc3d2e1f0;
+        for (let block = 0; block < words.length; block += 16) {
+          for (let t = 0; t < 80; t += 1) {
+            if (t < 16) {
+              w[t] = words[block + t];
+            } else {
+              const x = w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16];
+              w[t] = (x << 1) | (x >>> 31);
+            }
+          }
+          let a = h0;
+          let b = h1;
+          let c = h2;
+          let d = h3;
+          let e = h4;
+          for (let t = 0; t < 80; t += 1) {
+            let f;
+            let k;
+            if (t < 20) {
+              f = (b & c) | (~b & d);
+              k = 0x5a827999;
+            } else if (t < 40) {
+              f = b ^ c ^ d;
+              k = 0x6ed9eba1;
+            } else if (t < 60) {
+              f = (b & c) | (b & d) | (c & d);
+              k = 0x8f1bbcdc;
+            } else {
+              f = b ^ c ^ d;
+              k = 0xca62c1d6;
+            }
+            const next = (((a << 5) | (a >>> 27)) + f + e + k + w[t]) >>> 0;
+            e = d;
+            d = c;
+            c = (b << 30) | (b >>> 2);
+            b = a;
+            a = next;
+          }
+          h0 = (h0 + a) >>> 0;
+          h1 = (h1 + b) >>> 0;
+          h2 = (h2 + c) >>> 0;
+          h3 = (h3 + d) >>> 0;
+          h4 = (h4 + e) >>> 0;
+        }
+        return [h0, h1, h2, h3, h4]
+          .map(function (value) {
+            return (value >>> 0).toString(16).padStart(8, '0');
+          })
+          .join('');
+      }
+
+      /** The id git gives a file with this text: sha1("blob <size>\0<bytes>"). */
+      function gitBlobSha(text) {
+        const body = new TextEncoder().encode(text);
+        const header = new TextEncoder().encode('blob ' + body.length + '\0');
+        const bytes = new Uint8Array(header.length + body.length);
+        bytes.set(header, 0);
+        bytes.set(body, header.length);
+        return sha1(bytes);
+      }
+
+      /** File name of a section: "01 · Onboarding & Auth" becomes "01-onboarding-auth". */
+      function slugify(name, id, used) {
+        let slug = name
+          .normalize('NFKD')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '');
+        if (!slug) {
+          slug = 'section-' + id.replace(/[^0-9]+/g, '-');
+        }
+        let unique = slug;
+        for (let count = 2; used.has(unique); count += 1) {
+          unique = slug + '-' + count;
+        }
+        used.add(unique);
+        return unique;
+      }
+
+      /**
+       * The files of one export: strings.json with every string, and sections/<slug>.json with the
+       * strings each section uses. Strings in several sections are in each of their files.
+       */
+      function buildFiles(data, sections) {
+        const byName = new Map();
+        for (const variable of data.variables) {
+          byName.set(variable.name, variable);
+        }
+        const files = [{ name: 'strings.json', text: serialise(data), count: data.variables.length }];
+        const used = new Set([UNSORTED]);
+        const placed = new Set();
+        const sorted = sections.slice().sort(function (a, b) {
+          return a.name.localeCompare(b.name);
+        });
+        function sectionFile(slug, source, names) {
+          const variables = names
+            .map(function (name) {
+              return byName.get(name);
+            })
+            .filter(Boolean);
+          return {
+            name: 'sections/' + slug + '.json',
+            section: source.section,
+            count: variables.length,
+            text: serialise({
+              $comment: data.$comment,
+              formatVersion: data.formatVersion,
+              source: Object.assign({}, data.source, source),
+              modes: data.modes,
+              variables: variables,
+            }),
+          };
+        }
+        for (const section of sorted) {
+          if (section.names.length === 0) {
+            continue;
+          }
+          const slug = slugify(section.name, section.id, used);
+          for (const name of section.names) {
+            placed.add(name);
+          }
+          files.push(
+            sectionFile(slug, { section: section.name, sectionId: section.id }, section.names),
+          );
+        }
+        const rest = data.variables
+          .map(function (variable) {
+            return variable.name;
+          })
+          .filter(function (name) {
+            return !placed.has(name);
+          });
+        if (rest.length > 0) {
+          files.push(sectionFile(UNSORTED, { section: null, sectionId: null }, rest));
+        }
+        return files;
+      }
+
+      /** A ZIP archive (stored, not compressed) of { name, text } files. */
+      function zip(files) {
+        const table = new Uint32Array(256);
+        for (let n = 0; n < 256; n += 1) {
+          let c = n;
+          for (let k = 0; k < 8; k += 1) {
+            c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+          }
+          table[n] = c >>> 0;
+        }
+        function crc32(bytes) {
+          let crc = 0xffffffff;
+          for (let index = 0; index < bytes.length; index += 1) {
+            crc = table[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8);
+          }
+          return (crc ^ 0xffffffff) >>> 0;
+        }
+        const encoder = new TextEncoder();
+        const parts = [];
+        const central = [];
+        let offset = 0;
+        for (const file of files) {
+          const name = encoder.encode(file.name);
+          const body = encoder.encode(file.text);
+          const crc = crc32(body);
+          const local = new DataView(new ArrayBuffer(30));
+          local.setUint32(0, 0x04034b50, true);
+          local.setUint16(4, 20, true);
+          local.setUint16(6, 0x0800, true);
+          local.setUint32(14, crc, true);
+          local.setUint32(18, body.length, true);
+          local.setUint32(22, body.length, true);
+          local.setUint16(26, name.length, true);
+          parts.push(local.buffer, name, body);
+          const entry = new DataView(new ArrayBuffer(46));
+          entry.setUint32(0, 0x02014b50, true);
+          entry.setUint16(4, 20, true);
+          entry.setUint16(6, 20, true);
+          entry.setUint16(8, 0x0800, true);
+          entry.setUint32(16, crc, true);
+          entry.setUint32(20, body.length, true);
+          entry.setUint32(24, body.length, true);
+          entry.setUint16(28, name.length, true);
+          entry.setUint32(42, offset, true);
+          central.push(entry.buffer, name);
+          offset += 30 + name.length + body.length;
+        }
+        let size = 0;
+        for (const part of central) {
+          size += part.byteLength;
+        }
+        const end = new DataView(new ArrayBuffer(22));
+        end.setUint32(0, 0x06054b50, true);
+        end.setUint16(8, files.length, true);
+        end.setUint16(10, files.length, true);
+        end.setUint32(12, size, true);
+        end.setUint32(16, offset, true);
+        return new Blob(parts.concat(central, [end.buffer]), { type: 'application/zip' });
       }
 
       async function github(method, path, body, accept) {
@@ -266,8 +485,31 @@
         return iso.slice(0, 10).replace(/-/g, '') + '-' + iso.slice(11, 19).replace(/:/g, '');
       }
 
+      function exportFolder(project) {
+        return 'projects/' + project + '/figma/';
+      }
+
       function exportPath(project) {
-        return 'projects/' + project + '/figma/strings.json';
+        return exportFolder(project) + 'strings.json';
+      }
+
+      /** Files already in projects/<project>/figma/sections/, by name, with their blob ids. */
+      async function listSectionFiles(base, project, branch) {
+        const entries = await github(
+          'GET',
+          base +
+            '/contents/' +
+            exportFolder(project) +
+            'sections?ref=' +
+            encodeURIComponent(branch),
+        );
+        const files = new Map();
+        for (const entry of Array.isArray(entries) ? entries : []) {
+          if (entry.type === 'file') {
+            files.set('sections/' + entry.name, entry.sha);
+          }
+        }
+        return files;
       }
 
       /** Project folders of the repository: the directories in projects/. */
@@ -285,7 +527,7 @@
           });
       }
 
-      function pullRequestBody(project, data, changes, skipped) {
+      function pullRequestBody(project, isNew, data, changes, files, skipped) {
         let body =
           'Translations of project **' +
           project +
@@ -297,28 +539,36 @@
           data.variables.length +
           ' strings in ' +
           data.modes.join(', ') +
-          '.\n\nThe **Figma sync** workflow converts `' +
-          exportPath(project) +
-          '` into `projects/' +
-          project +
-          '/source/` and `projects/' +
-          project +
-          '/generated/` and commits the result to this branch. Merge after the checks pass.\n';
+          ', split by the sections of the page **' +
+          data.source.page +
+          '**.\n\nThe files are in `' +
+          exportFolder(project) +
+          '`. If the repository has a workflow that converts them, it runs on this branch. ' +
+          'Merge after the checks pass.\n';
+        if (isNew) {
+          body +=
+            '\n> [!NOTE]\n> `projects/' +
+            project +
+            '/` is a new project. Add any setup the repository needs for it before merging.\n';
+        }
         if (changes.removed.length > 0) {
           body +=
             '\n> [!WARNING]\n> Removed or renamed strings break app code that still uses their ' +
-            'keys. Check with the Web, iOS and Android teams before merging.\n';
+            'keys. Check with the developers before merging.\n';
         }
         body += listSection('Added', changes.added);
         body += listSection('Changed', changes.changed);
         body += listSection('Removed', changes.removed);
+        body += listSection('Section files added', files.added);
+        body += listSection('Section files changed', files.changed);
+        body += listSection('Section files deleted (section removed or renamed)', files.deleted);
         if (skipped.length > 0) {
           body += '\nSkipped non-text variables: ' + skipped.join(', ') + '.\n';
         }
         return body;
       }
 
-      async function openPullRequest(data, skipped) {
+      async function openPullRequest(data, sections, skipped) {
         const repository = repositoryInput.value.trim();
         if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) {
           throw new Error('Repository must look like owner/name.');
@@ -350,31 +600,50 @@
         const headSha = head.object.sha;
 
         const projects = await listProjects(base, branch);
-        if (projects.indexOf(project) === -1) {
-          throw new Error(
+        const isNew = projects.indexOf(project) === -1;
+        if (isNew) {
+          write(
             'Project "' +
               project +
-              '" does not exist in ' +
+              '" is new in ' +
               repository +
-              '. Available: ' +
+              ' (existing: ' +
               (projects.join(', ') || 'none') +
-              '. A developer adds new projects in projects/<name>/.',
+              '). The pull request creates projects/' +
+              project +
+              '/.',
           );
         }
-        const path = exportPath(project);
-
-        const text = serialise(data);
+        const folder = exportFolder(project);
+        const files = buildFiles(data, sections);
+        const existing = await listSectionFiles(base, project, branch);
         const previousText = await github(
           'GET',
-          base + '/contents/' + path + '?ref=' + encodeURIComponent(branch),
+          base + '/contents/' + exportPath(project) + '?ref=' + encodeURIComponent(branch),
           null,
           RAW,
         );
-        if (previousText === text) {
+        if (previousText !== null) {
+          existing.set('strings.json', gitBlobSha(previousText));
+        }
+
+        const upload = files.filter(function (file) {
+          return existing.get(file.name) !== gitBlobSha(file.text);
+        });
+        const keep = new Set(
+          files.map(function (file) {
+            return file.name;
+          }),
+        );
+        const deleted = Array.from(existing.keys()).filter(function (name) {
+          return !keep.has(name);
+        });
+        if (upload.length === 0 && deleted.length === 0) {
           write('No changes: GitHub already has these ' + project + ' translations.');
           post({ type: 'notify', text: 'Translations are already up to date.' });
           return;
         }
+
         let previous = null;
         try {
           previous = previousText ? JSON.parse(previousText) : null;
@@ -382,29 +651,46 @@
           previous = null;
         }
         const changes = compare(previous, data);
+        const fileChanges = { added: [], changed: [], deleted: deleted };
+        for (const file of upload) {
+          if (file.name !== 'strings.json') {
+            (existing.has(file.name) ? fileChanges.changed : fileChanges.added).push(file.name);
+          }
+        }
         write(
           changes.added.length +
-            ' added, ' +
+            ' strings added, ' +
             changes.changed.length +
             ' changed, ' +
             changes.removed.length +
-            ' removed.',
+            ' removed. ' +
+            upload.length +
+            ' files to upload, ' +
+            deleted.length +
+            ' to delete.',
         );
 
         write('Uploading…');
-        const blob = await github('POST', base + '/git/blobs', {
-          content: toBase64(text),
-          encoding: 'base64',
-        });
+        const tree = [];
+        for (const file of upload) {
+          const blob = await github('POST', base + '/git/blobs', {
+            content: toBase64(file.text),
+            encoding: 'base64',
+          });
+          tree.push({ path: folder + file.name, mode: '100644', type: 'blob', sha: blob.sha });
+        }
+        for (const name of deleted) {
+          tree.push({ path: folder + name, mode: '100644', type: 'blob', sha: null });
+        }
         const headCommit = await github('GET', base + '/git/commits/' + headSha);
-        const tree = await github('POST', base + '/git/trees', {
+        const newTree = await github('POST', base + '/git/trees', {
           base_tree: headCommit.tree.sha,
-          tree: [{ path: path, mode: '100644', type: 'blob', sha: blob.sha }],
+          tree: tree,
         });
         const stamp = timestamp();
         const commit = await github('POST', base + '/git/commits', {
           message: 'feat(' + project + '): sync translations from Figma (' + stamp + ')',
-          tree: tree.sha,
+          tree: newTree.sha,
           parents: [headSha],
         });
         const newBranch = 'figma-sync/' + project + '/' + stamp;
@@ -416,40 +702,48 @@
           title: 'Sync ' + project + ' translations from Figma (' + stamp + ')',
           head: newBranch,
           base: branch,
-          body: pullRequestBody(project, data, changes, skipped),
+          body: pullRequestBody(project, isNew, data, changes, fileChanges, skipped),
         });
         write('Pull request opened:');
         writeLink(pull.html_url);
         post({ type: 'notify', text: 'Pull request #' + pull.number + ' opened.' });
       }
 
-      function download(data) {
+      function download(data, sections) {
+        const files = buildFiles(data, sections);
         const anchor = document.createElement('a');
-        anchor.href = URL.createObjectURL(
-          new Blob([serialise(data)], { type: 'application/json' }),
-        );
-        anchor.download = 'strings.json';
+        anchor.href = URL.createObjectURL(zip(files));
+        anchor.download = 'figma-translations.zip';
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
         write(
-          'Downloaded strings.json. Commit it as ' +
-            exportPath(projectInput.value.trim() || '<project>') +
+          'Downloaded figma-translations.zip with ' +
+            files.length +
+            ' files. Unzip it into ' +
+            exportFolder(projectInput.value.trim() || '<project>') +
             ' in the repository.',
         );
       }
 
-      syncButton.onclick = function () {
+      function startExport(purpose) {
         log.textContent = '';
+        if (!pageSelect.value) {
+          write('Pick a page first.', 'error');
+          return;
+        }
         busy(true);
-        write('Reading the Strings variables…');
-        post({ type: 'export', purpose: 'sync' });
+        const name = pageSelect.selectedOptions[0].textContent;
+        write('Reading the strings of each section on "' + name + '"…');
+        post({ type: 'export', purpose: purpose, page: pageSelect.value });
+      }
+
+      syncButton.onclick = function () {
+        startExport('sync');
       };
 
       downloadButton.onclick = function () {
-        log.textContent = '';
-        busy(true);
-        post({ type: 'export', purpose: 'download' });
+        startExport('download');
       };
 
       document.getElementById('forget').onclick = function () {
@@ -467,6 +761,14 @@
           repositoryInput.value = message.repository;
           projectInput.value = message.project;
           tokenInput.value = message.token;
+          pageSelect.textContent = '';
+          for (const page of message.pages) {
+            const option = document.createElement('option');
+            option.value = page.id;
+            option.textContent = page.name;
+            pageSelect.appendChild(option);
+          }
+          pageSelect.value = message.page;
         } else if (message.type === 'error') {
           write(message.message, 'error');
           busy(false);
@@ -476,13 +778,17 @@
               message.data.variables.length +
               ' strings in ' +
               message.data.modes.join(', ') +
-              '.',
+              ' (collection "' +
+              message.data.source.collection +
+              '") and ' +
+              message.sections.length +
+              ' sections.',
           );
           try {
             if (message.purpose === 'download') {
-              download(message.data);
+              download(message.data, message.sections);
             } else {
-              await openPullRequest(message.data, message.skipped);
+              await openPullRequest(message.data, message.sections, message.skipped);
             }
           } catch (error) {
             write(error instanceof Error ? error.message : String(error), 'error');
