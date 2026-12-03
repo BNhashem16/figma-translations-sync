@@ -1,0 +1,11 @@
+{
+  "name": "figma-translations-sync",
+  "private": true,
+  "description": "Figma plugin that turns string variables into ready-to-copy iOS, Android and Web translation files.",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
