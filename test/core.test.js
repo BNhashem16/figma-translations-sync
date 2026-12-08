@@ -330,3 +330,33 @@ test('report: lists strings without a key as a Markdown table', function () {
   const markdown = Core.reportMarkdown(WEB, figma([]), result, 'keys/test.json');
   assert.match(markdown, /\| web\/0009 \| Only \\\| here \|/);
 });
+
+test('modes: upper-case codes and language names are read as language codes', function () {
+  const data = Core.normalizeModes(
+    figma(
+      [{ name: 'login', values: { AR: 'دخول', ' EN ': 'Log in', French: 'Connexion', 'Türkçe': 'Giriş' } }],
+      ['AR', ' EN ', 'French', 'Türkçe'],
+    ),
+  );
+  assert.deepEqual(Array.from(data.modes), ['ar', 'en', 'fr', 'tr']);
+  assert.deepEqual(Object.assign({}, data.variables[0].values), {
+    ar: 'دخول',
+    en: 'Log in',
+    fr: 'Connexion',
+    tr: 'Giriş',
+  });
+  assert.deepEqual(Core.normalizeModes(data), data, 'running it twice changes nothing');
+  assert.throws(function () {
+    Core.normalizeModes(figma([], ['EN', 'en']));
+  }, /Figma modes "EN" and "en" are the same language/);
+});
+
+test('plan: a collection with EN/AR modes uses the en reference language', function () {
+  const result = Core.plan(
+    platform({ en: 'en.lproj/Localizable.strings', ar: 'ar.lproj/Localizable.strings' }, { nameIsKey: true }),
+    figma([{ name: 'login', values: { EN: 'Sign in', AR: 'تسجيل الدخول' } }], ['AR', 'EN']),
+    { en: '"login" = "Log in";\n', ar: '"login" = "دخول";\n' },
+    {},
+  );
+  assert.match(fileOf(result, 'ar'), /"login" = "تسجيل الدخول";/);
+});

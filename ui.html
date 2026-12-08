@@ -477,6 +477,7 @@
          * reference-language text is the same as its text. Strings with no key are reported.
          */
         function plan(platform, figma, texts, saved) {
+          figma = normalizeModes(figma);
           const languages = Object.keys(platform.files);
           const format = formatOf(platform.files[languages[0]]);
           const reference = platform.referenceLanguage || 'en';
@@ -808,8 +809,56 @@
           return text;
         }
 
+        /** Language names a designer may give a Figma mode instead of the language code. */
+        const LANGUAGE_NAMES = {
+          english: 'en',
+          arabic: 'ar',
+          'العربية': 'ar',
+          'عربي': 'ar',
+          french: 'fr',
+          'français': 'fr',
+          francais: 'fr',
+          turkish: 'tr',
+          'türkçe': 'tr',
+          turkce: 'tr',
+        };
+
+        /** The language code of a Figma mode name: "EN", " en ", "English" and "en" are all "en". */
+        function languageOf(modeName) {
+          const name = String(modeName).trim().toLowerCase();
+          return LANGUAGE_NAMES[name] || name;
+        }
+
+        /**
+         * Returns the export with every mode renamed to its language code, in modes and in the
+         * values of each variable. Running it twice changes nothing.
+         */
+        function normalizeModes(figma) {
+          const modes = figma.modes.map(languageOf);
+          const seen = {};
+          modes.forEach(function (code, index) {
+            if (seen[code] !== undefined) {
+              throw new Error(
+                'Figma modes "' + figma.modes[seen[code]] + '" and "' + figma.modes[index] + '" are the same language.',
+              );
+            }
+            seen[code] = index;
+          });
+          return Object.assign({}, figma, {
+            modes: modes,
+            variables: figma.variables.map(function (variable) {
+              const values = {};
+              Object.keys(variable.values || {}).forEach(function (mode) {
+                values[languageOf(mode)] = variable.values[mode];
+              });
+              return Object.assign({}, variable, { values: values });
+            }),
+          });
+        }
+
         return {
           plan: plan,
+          normalizeModes: normalizeModes,
           reportMarkdown: reportMarkdown,
           formatOf: formatOf,
           formats: FORMATS,
@@ -998,30 +1047,48 @@
             return entry.name;
           });
         const known = [];
+        // A broken platforms.json in one project must not stop the other projects: it is only
+        // reported when no project uses this Figma file.
+        const problems = [];
         for (const project of projects) {
-          const text = await readText(repository, 'projects/' + project + '/' + CONFIG_FILE, branch);
-          if (text === null) {
+          const configPath = 'projects/' + project + '/' + CONFIG_FILE;
+          const text = await readText(repository, configPath, branch);
+          // An empty file is a project that is not set up yet.
+          if (text === null || !text.trim()) {
             continue;
           }
           let config;
           try {
             config = JSON.parse(text);
           } catch (error) {
-            throw new Error('projects/' + project + '/' + CONFIG_FILE + ' is not valid JSON.');
+            problems.push(configPath + ' is not valid JSON');
+            continue;
+          }
+          if (!config || typeof config !== 'object' || Array.isArray(config)) {
+            problems.push(configPath + ' must be a JSON object');
+            continue;
           }
           const platforms = [];
-          for (const id of Object.keys(config.platforms || {})) {
-            const platform = checkPlatform(project, id, config.platforms[id]);
-            known.push(project + ': ' + platform.label + ' ← "' + platform.figmaFile + '"');
-            // "Mazaady web", "mazaady-web" and "Mazaady Web" are the same file name here.
-            if (slug(String(platform.figmaFile || '')) === slug(fileName)) {
-              platforms.push(platform);
+          try {
+            for (const id of Object.keys(config.platforms || {})) {
+              const platform = checkPlatform(project, id, config.platforms[id]);
+              known.push(project + ': ' + platform.label + ' ← "' + platform.figmaFile + '"');
+              // "Mazaady web", "mazaady-web" and "Mazaady Web" are the same file name here.
+              if (slug(String(platform.figmaFile || '')) === slug(fileName)) {
+                platforms.push(platform);
+              }
             }
+          } catch (error) {
+            problems.push(error.message.replace(/\.$/, ''));
+            continue;
           }
           if (platforms.length > 0) {
             return { project: project, platforms: platforms };
           }
         }
+        const problemText = problems.length
+          ? ' Fix these files too: ' + problems.join('; ') + '.'
+          : '';
         if (known.length === 0) {
           throw new Error(
             'No projects/<project>/' +
@@ -1032,7 +1099,8 @@
               repository +
               '. Add one (see the README, Configuration) and merge it into ' +
               branch +
-              '.',
+              '.' +
+              problemText,
           );
         }
         throw new Error(
@@ -1044,7 +1112,8 @@
             CONFIG_FILE +
             ' to this file name. Configured: ' +
             (known.join('; ') || 'none') +
-            '.',
+            '.' +
+            problemText,
         );
       }
 
@@ -1512,6 +1581,7 @@
               '").',
           );
           try {
+            message.data = Core.normalizeModes(message.data);
             if (message.purpose === 'download') {
               await download(message.data);
             } else {

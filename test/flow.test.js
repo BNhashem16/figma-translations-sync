@@ -251,6 +251,32 @@ test('flow: explains a missing app file and an unknown Figma file', async functi
   );
 });
 
+test('flow: an empty or broken platforms.json in another project does not block this one', async function () {
+  for (const broken of ['\n', '{ "platforms": ', '[]', '{ "platforms": { "ios": { "figmaFile": "X" } } }']) {
+    const files = Object.assign({}, APP_FILES, {
+      'acme/translations:main:projects/other/platforms.json': broken,
+    });
+    const github = fakeGitHub(files);
+    const window = loadWindow(github);
+    await window.sandbox.openPullRequest(
+      figmaExport('shop-app', [{ name: 'login', values: { en: 'Log in', ar: 'تسجيل الدخول' } }]),
+      [],
+    );
+    assert.equal(github.state.pulls.length, 1, 'shop still syncs when other is ' + JSON.stringify(broken));
+  }
+});
+
+test('flow: names the broken platforms.json when no project uses the Figma file', async function () {
+  const files = Object.assign({}, APP_FILES, {
+    'acme/translations:main:projects/other/platforms.json': '{ "platforms": ',
+  });
+  const window = loadWindow(fakeGitHub(files));
+  await assert.rejects(
+    window.sandbox.openPullRequest(figmaExport('Other file', []), []),
+    /No platform in acme\/translations uses the Figma file "Other file"\..*Fix these files too: projects\/other\/platforms\.json is not valid JSON\./,
+  );
+});
+
 test('flow: without "repository", reads and writes the app files kept in ready/', async function () {
   const config = {
     platforms: {
